@@ -27,6 +27,10 @@ npm run build      # produces dist/
 - **Cloudflare Pages** — `npx wrangler pages deploy dist` (or upload `dist` in the dashboard) → `*.pages.dev`, no bandwidth cap.
 - **GitHub Pages** (used for the link above) — every push to `main` rebuilds and redeploys via `.github/workflows/pages.yml`.
 
+## Comfort
+
+The image and sound are tuned for long sessions: ~5 pm light under heavy overcast, lightning as single soft flashes (no strobing; softer still if your system asks for reduced motion, or switch it off in the gear menu), light rain that stays off the lens, and a smooth wind-and-sea sound without sharp clicks or whistles.
+
 ## Controls
 
 | Input | Action |
@@ -35,8 +39,7 @@ npm run build      # produces dist/
 | W / S or ↑ / ↓ | Throttle — hold to move the lever (stop → full in 1 s); it stays where you leave it |
 | A / D or ← / → | Wheel to port / starboard (springs back when released) |
 | X | Stop engine |
-| Left-drag | Orbit around the boat (it always stays centred; the camera turns with the boat) |
-| Double-click | Optional free look (mouse moves the view without holding); Esc releases it |
+| Left-drag | Orbit around the boat (it always stays centred; the camera turns with the boat when you steer) |
 | R | Reset the camera behind the boat |
 | Wheel / pinch | Zoom |
 | Touch (phones, iPad) | Left stick: throttle and wheel · drag: look · pinch: zoom |
@@ -64,7 +67,7 @@ The original design brief targeted WebGPU. This build uses **WebGL 2** through t
 | Boat & water | A CPU twin of the big waves (128² FFT in a Web Worker) drives buoyancy probes on a 6-DOF hull with thrust, rudder, drag and wind. A wake/interaction map adds the bow wave, a broken hull collar, run-up along the topsides and a prop-driven stern boil. |
 | Spray & deck | 65,536 GPU particles: slam bursts, bow wash, run-up and shedding off the hull, green water that lands on deck and drains through the freeing ports, drips, and spindrift torn off crests. A moving water sheet covers the deck when it is awash. |
 | Light | Linear HDR. A shaded deck flood, a mast work flood that lights the sea around the hull, a searchlight with a volumetric beam, nav lights with correct sectors, all occluded by the hull and wheelhouse and shadowed by the waves. Lightning with multi-stroke timing, a branching channel, and lit cloud and rain curtains. Lamps light the rain and spume around them. |
-| Camera & post | A ~72 mm lens on a camera boat that rides the swell with a level horizon and ≥ 0.85 m clearance; depth of field and 1/50 s motion blur (rain, spray and bolts are drawn after them); bloom and wet-lens glare; video-style auto-exposure that holds during a strike so the flash clips; refracting lens droplets; ACES; sensor grain and black pedestal. Dynamic resolution keeps the frame rate. |
+| Camera & post | A game chase camera: the boat is always centred, the view follows your steering (not the waves), stays above the crests and never shakes except a small nod on big slams. Clean image built for long play: no film grain, no strobing, a mild vignette, steady exposure, soft storm haze, edge smoothing (FXAA). Ultra adds a light motion blur and depth of field. |
 | Audio | Web Audio synthesis: wind and rigging, rain, sea, diesel, hull slams, green water, and thunder delayed by the strike distance (343 m/s). |
 
 Tests for the ocean maths (FFT, spectrum, crest sharpening, CPU twin):

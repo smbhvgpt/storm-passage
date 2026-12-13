@@ -48,8 +48,7 @@ export class Controls {
   started = false;
   /**
    * Optional hook run when the player first takes the helm (e.g. the graphics picker). Return true
-   * to hold the start; call `begin()` again (inside a user gesture, so sound and pointer lock are
-   * allowed) when ready, after clearing or satisfying the gate.
+   * to hold the start; call `begin()` again (inside a user gesture, so sound is allowed) when ready, after clearing or satisfying the gate.
    */
   gate: (() => boolean) | null = null;
   readonly isTouch: boolean;
@@ -72,24 +71,29 @@ export class Controls {
       <div class="start-inner">
         <div class="title">STORM PASSAGE</div>
         <div class="sub">${this.isTouch ? 'Tap' : 'Click'} to take the helm</div>
-        <div class="keys keys-desk">W / S&nbsp; throttle &nbsp;·&nbsp; A / D&nbsp; wheel &nbsp;·&nbsp; X&nbsp; stop &nbsp;·&nbsp; drag&nbsp; look &nbsp;·&nbsp; wheel&nbsp; zoom &nbsp;·&nbsp; R&nbsp; reset view &nbsp;·&nbsp; M&nbsp; sound &nbsp;·&nbsp; H&nbsp; hud &nbsp;·&nbsp; double-click&nbsp; free look</div>
+        <div class="keys keys-desk">W / S&nbsp; throttle &nbsp;·&nbsp; A / D&nbsp; wheel &nbsp;·&nbsp; X&nbsp; stop &nbsp;·&nbsp; left-drag&nbsp; orbit &nbsp;·&nbsp; wheel&nbsp; zoom &nbsp;·&nbsp; R&nbsp; reset view &nbsp;·&nbsp; M&nbsp; sound &nbsp;·&nbsp; H&nbsp; hud</div>
         <div class="keys keys-touch">left stick&nbsp; throttle &amp; wheel &nbsp;·&nbsp; drag&nbsp; look &nbsp;·&nbsp; pinch&nbsp; zoom</div>
       </div>`;
     document.body.appendChild(this.overlay);
     this.overlay.addEventListener('click', () => this.begin());
+    // A press that travelled more than 4 px is an orbit drag, not a click.
+    let downX = 0;
+    let downY = 0;
+    let dragged = false;
+    canvas.addEventListener('pointerdown', (e) => {
+      downX = e.clientX;
+      downY = e.clientY;
+      dragged = false;
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!dragged && (e.buttons & 1) !== 0 && Math.hypot(e.clientX - downX, e.clientY - downY) > 4) dragged = true;
+    });
     canvas.addEventListener('click', () => {
+      if (dragged) return;
       if (!this.isTouch && !this.started) this.begin();
     });
-    // Mouse look is drag-to-orbit (left button held). Double-click toggles an optional free look
-    // (pointer lock) for players who prefer it; Esc releases it.
-    canvas.addEventListener('dblclick', () => {
-      if (this.isTouch || !this.started) return;
-      if (document.pointerLockElement === canvas) document.exitPointerLock?.();
-      else {
-        const p = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
-        p?.catch?.(() => {});
-      }
-    });
+    // Mouse look is drag-to-orbit only (left button held; see CameraRig). Comfort: no pointer-lock
+    // free look, which turned every hand movement into a camera swing.
     // Physical key positions (e.code), so WASD works on any layout and a modifier pressed
     // mid-hold can't change the key-up value and leave a key stuck.
     const name = (e: KeyboardEvent): string => {

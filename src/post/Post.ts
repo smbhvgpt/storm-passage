@@ -3,7 +3,7 @@ import { lighting } from '../render/lighting';
 import { LensDrops, fullscreenTriangle } from './LensDrops';
 import {
   ADAPT_FRAG, AVG_FRAG, BACKDROP_FRAG, COMPOSITE_FRAG, DOF_GATHER_FRAG, DOF_PREP_FRAG, DOF_RESOLVE_FRAG, DOF_TILE_FRAG,
-  DOWNSAMPLE_FRAG, FOG_FRAG, FS_VERT, GHOST_FRAG, LAMP_GLARE_FRAG, LUM_FRAG, MOTION_BLUR_FRAG, STAR_FRAG, UPSAMPLE_FRAG,
+  DOWNSAMPLE_FRAG, FOG_FRAG, FS_VERT, FXAA_FRAG, GHOST_FRAG, LAMP_GLARE_FRAG, LUM_FRAG, MOTION_BLUR_FRAG, STAR_FRAG, UPSAMPLE_FRAG,
 } from './shaders';
 
 /**
@@ -44,6 +44,13 @@ export interface PostRenderOptions {
 
 export interface PostSettings {
   bloom: boolean;
+  /** Post edge anti-aliasing after tone mapping (cheap; used instead of MSAA below Ultra). */
+  fxaa: boolean;
+  /**
+   * Broad, low-contrast storm haze: energy-conserving mix toward a wide bloom level (0 = off).
+   * Softens the air and lifts the deepest shadows gently without noise.
+   */
+  hazeMix: number;
   motionBlur: boolean;
   drops: boolean;
   autoExposure: boolean;
@@ -111,6 +118,12 @@ export interface PostSettings {
   maxBlur: number;
   /** Exposure multiplier used when autoExposure is off. */
   manualExposure: number;
+  /**
+   * Centre of the auto-exposure range (exposure multiplier). Auto exposure may only trim within
+   * +-autoRangeEV of it, so it never pumps the image (comfort).
+   */
+  baseExposure: number;
+  autoRangeEV: number;
   /** Seconds (time constant) to adapt toward a brighter / darker scene. */
   adaptUp: number;
   adaptDown: number;
@@ -119,10 +132,14 @@ export interface PostSettings {
   maxExposure: number;
   /** Lateral CA strength (per-channel magnification). */
   chromatic: number;
+  /**
+   * Extra static luma dither in display codes on top of the +-1 code anti-banding dither (0 = none).
+   * There is no time-varying or chroma grain any more (it made the image boil).
+   */
   grainStrength: number;
   vignetteStrength: number;
   dropRefraction: number;
-  /** Grain cell size in render pixels (1.5-2 px reads as sensor noise, 1 px as synthetic). */
+  /** Unused (kept for settings compatibility). */
   grainSize: number;
   /** Camera white balance gains (linear RGB): a fixed ~4300 K setting under 6500 K-referenced scene colours. */
   whiteBalance: THREE.Vector3;
@@ -165,53 +182,65 @@ export class Post {
   readonly lens: LensDrops;
   /** Exposure compensation in EV stops (applied on top of auto/manual exposure). */
   exposureCompensation = 0;
+  // Comfort-first defaults: a calm, clean image. No grain, chromatic aberration, rolling-shutter
+  // tear, ghosts or starburst; a mild vignette, near-neutral white balance, slow narrow
+  // auto-exposure, no post-flash black-out. Motion blur / DOF are only switched on by Ultra
+  // (Quality.ts), with a short shutter and small CoC.
   readonly settings: PostSettings = {
     bloom: true,
-    motionBlur: true,
+    fxaa: true,
+    hazeMix: 0.08,
+    motionBlur: false,
     drops: true,
     autoExposure: true,
-    grain: true,
-    chromaticAberration: true,
+    grain: false,
+    chromaticAberration: false,
     vignette: true,
     grade: true,
     halation: true,
-    rollingShutter: true,
-    starburst: true,
-    ghosts: true,
-    lampGlare: 1,
-    dof: true,
-    fogStructure: 1,
+    rollingShutter: false,
+    starburst: false,
+    ghosts: false,
+    lampGlare: 0.3,
+    dof: false,
+    fogStructure: 0.5,
     flashCurtains: true,
     bloomStrength: 0.07,
-    veil: 0.03,
-    halationStrength: 0.05,
+    veil: 0.02,
+    halationStrength: 0.02,
     starStrength: 0.035,
     starThreshold: 20,
-    smearStrength: 1.5,
+    smearStrength: 1.0,
     focalLength: 0.072,
-    ghostStrength: 0.25,
+    ghostStrength: 0,
     ghostThreshold: 25,
     veilGlobal: 0.008,
     aperture: 0.025,
-    maxCoc: 12,
-    exposureTime: 1 / 50,
+    maxCoc: 4,
+    // At most half a display frame of motion (capped again in stageScene), short smear only.
+    exposureTime: 1 / 120,
     shutterAngle: 180,
-    maxBlur: 0.08,
-    manualExposure: 1.5,
-    adaptUp: 2.5,
-    adaptDown: 4.0,
+    maxBlur: 0.02,
+    manualExposure: 0.75,
+    // ~0.9 puts the open sea near sRGB 55-70 and the horizon near 140-150 (5 pm overcast target).
+    baseExposure: 0.75,
+    autoRangeEV: 0.6,
+    adaptUp: 6.0,
+    adaptDown: 7.0,
     minExposure: 0.04,
     maxExposure: 2.5,
-    chromatic: 0.0012,
-    grainStrength: 1,
+    chromatic: 0,
+    grainStrength: 0,
     vignetteStrength: 1,
     dropRefraction: 0.12,
     grainSize: 1.6,
-    whiteBalance: new THREE.Vector3(0.86, 1.0, 1.2),
-    blackLevel: 0.0022,
+    whiteBalance: new THREE.Vector3(0.96, 1.0, 1.04),
+    blackLevel: 0,
     flashHold: 0.35,
     flashLatency: 0.15,
-    flashDipEV: -3.0,
+    // Comfort: no post-flash gain dip (it blacked the frame out after every strike). If re-enabled,
+    // keep it >= -0.35 EV; it recovers over ~0.4 s (ADAPT_FRAG).
+    flashDipEV: 0,
     flashDipTau: 0.25,
     flashDipGain: 0.6,
     flashDipHeadroom: 1.0,
@@ -238,6 +267,9 @@ export class Post {
   private readonly dofHalfRT: RT;
   /** Full-res result of motion blur + murk + depth of field (split render: the backdrop source). */
   private readonly preRT: RT;
+  /** Tone-mapped LDR composite (sRGB-encoded, luma in A) for the FXAA pass. */
+  private readonly ldrRT: RT;
+  private readonly fxaaMat: THREE.ShaderMaterial;
   private flashTimer = 0;
   /** Seconds since the current flash rose (gain-loop latency). */
   private flashAge = 1e9;
@@ -320,6 +352,7 @@ export class Post {
     };
     this.mbRT = new THREE.WebGLRenderTarget(w, h, colorOpts);
     this.preRT = new THREE.WebGLRenderTarget(w, h, colorOpts);
+    this.ldrRT = new THREE.WebGLRenderTarget(w, h, { ...colorOpts, type: THREE.UnsignedByteType });
     this.fogRT = new THREE.WebGLRenderTarget(w, h, colorOpts);
     for (let i = 0; i < BLOOM_LEVELS; i++) {
       this.down.push(new THREE.WebGLRenderTarget(1, 1, colorOpts));
@@ -512,7 +545,9 @@ export class Post {
       ghostAmount: { value: 0 },
       veilGlobal: { value: 0 },
       tAdapt: { value: null },
-      tAdaptPrev: { value: null },
+      tHaze: { value: null },
+      hazeMix: { value: 0 },
+      lumaAlpha: { value: 0 },
       tDrops: { value: null },
       dropTexel: { value: new THREE.Vector2(1, 1) },
       resolution: { value: new THREE.Vector2(w, h) },
@@ -522,22 +557,23 @@ export class Post {
       starAmount: { value: 0 },
       caAmount: { value: 0.0028 },
       vignetteAmount: { value: 1 },
-      grainAmount: { value: 1 },
-      grainSize: { value: 1.6 },
+      grainAmount: { value: 0 },
       gradeAmount: { value: 1 },
       whiteBalance: { value: new THREE.Vector3(1, 1, 1) },
-      blackLevel: { value: 0.0022 },
+      blackLevel: { value: 0 },
       dropsOn: { value: 1 },
       dropRefraction: { value: 0.12 },
-      frameIndex: { value: 0 },
-      rsOn: { value: 1 },
-      rsBand: { value: 0.5 },
       wetness: { value: 0 },
       tLampGlare: { value: this.lampRT.texture },
       lampUv: { value: this.lampUv },
       lampAux: { value: this.lampAux },
       lampGlare: { value: 1 },
       radPerUv: { value: 0.28 },
+    });
+
+    this.fxaaMat = mk(FXAA_FRAG, {
+      tSrc: { value: this.ldrRT.texture },
+      texel: { value: new THREE.Vector2(1 / w, 1 / h) },
     });
 
     this.quad = new THREE.Mesh(fullscreenTriangle(), this.compMat);
@@ -562,6 +598,8 @@ export class Post {
     }
     this.mbRT.setSize(w, h);
     this.preRT.setSize(w, h);
+    this.ldrRT.setSize(w, h);
+    (this.fxaaMat.uniforms.texel.value as THREE.Vector2).set(1 / w, 1 / h);
     this.fogRT.setSize(w, h);
     let lw = w;
     let lh = h;
@@ -673,8 +711,10 @@ export class Post {
     am.dt.value = Math.min(Math.max(dt, 0), 0.1);
     am.tauUp.value = s.adaptUp;
     am.tauDown.value = s.adaptDown;
-    am.minExposure.value = s.minExposure;
-    am.maxExposure.value = s.maxExposure;
+    // Comfort: auto exposure only trims within +-autoRangeEV of the base exposure (no pumping).
+    const range = Math.pow(2, Math.max(s.autoRangeEV, 0));
+    am.minExposure.value = Math.max(s.minExposure, s.baseExposure / range);
+    am.maxExposure.value = Math.min(s.maxExposure, s.baseExposure * range);
     {
       // The gain loop reacts to a strike only after its latency (a few frames): the first return
       // stroke is recorded at the frozen night exposure and clips; the metered dip (ADAPT_FRAG) then
@@ -686,7 +726,8 @@ export class Post {
       // A new strike can re-trigger the latency once the previous one has fully released.
       if (this.flashTimer <= 0 && opts.flash < 0.02 && this.flashAge > s.flashLatency) this.flashAge = 1e9;
       am.dipArm.value = this.flashAge < 1e8 && this.flashAge > s.flashLatency ? 1 : 0;
-      am.dipMax.value = s.autoExposure ? Math.min(s.flashDipEV, 0) : 0;
+      // Comfort: never deeper than -0.35 EV.
+    am.dipMax.value = s.autoExposure ? Math.min(Math.max(s.flashDipEV, -0.35), 0) : 0;
       am.dipTau.value = s.flashDipTau;
       am.dipGain.value = s.flashDipGain;
       am.dipHeadroom.value = s.flashDipHeadroom;
@@ -777,7 +818,8 @@ export class Post {
     cm.tSoft.value = this.down[1].texture;
     cm.tWide.value = this.up[4].texture;
     cm.tAdapt.value = cur.texture;
-    cm.tAdaptPrev.value = prev.texture;
+    cm.tHaze.value = this.up[3].texture;
+    cm.hazeMix.value = s.bloom ? Math.min(Math.max(s.hazeMix, 0), 0.3) : 0;
     cm.tDrops.value = this.lens.target.texture;
     (cm.dropTexel.value as THREE.Vector2).set(1 / this.lens.target.width, 1 / this.lens.target.height);
     cm.bloomStrength.value = s.bloom ? s.bloomStrength : 0;
@@ -789,20 +831,25 @@ export class Post {
     cm.veilGlobal.value = veilOn ? s.veilGlobal : 0;
     cm.caAmount.value = s.chromaticAberration ? s.chromatic : 0;
     cm.vignetteAmount.value = s.vignette ? s.vignetteStrength : 0;
-    cm.grainAmount.value = s.grain ? s.grainStrength : 0;
-    cm.grainSize.value = s.grainSize;
+    cm.grainAmount.value = s.grain ? Math.min(s.grainStrength, 1) : 0;
     cm.gradeAmount.value = s.grade ? 1 : 0;
     (cm.whiteBalance.value as THREE.Vector3).copy(s.whiteBalance);
     cm.blackLevel.value = s.blackLevel;
     cm.dropsOn.value = dropsOn ? 1 : 0;
     cm.dropRefraction.value = s.dropRefraction;
-    cm.frameIndex.value = this.frame;
-    cm.rsOn.value = s.rollingShutter && this.hasPrev ? 1 : 0;
-    cm.rsBand.value = 0.15 + 0.7 * fract(this.frame * 0.618034);
+    // (Rolling-shutter tear removed for comfort: s.rollingShutter is ignored.)
     cm.wetness.value = dropsOn ? this.lens.wetness : 0;
     cm.lampGlare.value = lampOn ? s.lampGlare : 0;
     cm.radPerUv.value = 2 / camera.projectionMatrix.elements[5];
-    this.pass(this.compMat, null);
+    if (s.fxaa) {
+      // Composite into an LDR target (luma in A), then edge AA to the screen.
+      cm.lumaAlpha.value = 1;
+      this.pass(this.compMat, this.ldrRT);
+      this.pass(this.fxaaMat, null);
+    } else {
+      cm.lumaAlpha.value = 0;
+      this.pass(this.compMat, null);
+    }
 
     // ---- history ----
     this.prevViewProj.copy(this.viewProj);
@@ -835,10 +882,12 @@ export class Post {
     if (s.motionBlur && dt > 0 && this.hasPrev) {
       const u = this.mbMat.uniforms;
       u.anchorOn.value = anchor ? 1 : 0;
-      // Fraction of the frame-to-frame motion the shutter is open for. A fixed exposure time (video
-      // camera) can exceed one display frame at high frame rates; cap it at 1.5 frames.
-      u.shutter.value = s.exposureTime > 0 ? Math.min(s.exposureTime / Math.max(dt, 1e-3), 1.5) : s.shutterAngle / 360;
-      u.maxBlur.value = s.maxBlur;
+      // Fraction of the frame-to-frame motion the shutter is open for. Comfort: never more than half
+      // a display frame (was up to 1.5 frames), and a short maximum length, so camera motion does not
+      // smear the whole frame.
+      const shutter = s.exposureTime > 0 ? s.exposureTime / Math.max(dt, 1e-3) : s.shutterAngle / 360;
+      u.shutter.value = Math.min(shutter, 0.5);
+      u.maxBlur.value = Math.min(s.maxBlur, 0.02);
       u.cameraNear.value = camera.near;
       u.cameraFar.value = camera.far;
       u.frameIndex.value = this.frame;
@@ -872,7 +921,7 @@ export class Post {
         u.cameraFar.value = camera.far;
         u.cocScale.value = 0.5 * s.aperture * focalPx;
         u.focusDist.value = focus;
-        u.maxCoc.value = s.maxCoc;
+        u.maxCoc.value = Math.min(s.maxCoc, 4); // comfort: small defocus only
       }
       this.dofPrepMat.uniforms.tColor.value = src;
       this.pass(this.dofPrepMat, this.dofPrepRT);
@@ -924,12 +973,12 @@ export class Post {
     for (const t of this.up) t.dispose();
     this.lumRT.dispose();
     this.starRT.dispose();
-    for (const t of [this.ghostRT, this.avgRT, this.lampRT, this.preRT, this.dofPrepRT, this.dofTileRT, this.dofHalfRT]) t.dispose();
+    for (const t of [this.ldrRT, this.ghostRT, this.avgRT, this.lampRT, this.preRT, this.dofPrepRT, this.dofTileRT, this.dofHalfRT]) t.dispose();
     for (const t of this.adapt) t.dispose();
     this.lens.dispose();
     this.quad.geometry.dispose();
     for (const m of [this.mbMat, this.fogMat, this.downMat, this.upMat, this.lumMat, this.adaptMat, this.compMat, this.starMat, this.ghostMat, this.avgMat, this.lampMat,
-      this.dofPrepMat, this.dofTileMat, this.dofGatherMat, this.dofResolveMat, this.backdropMat]) m.dispose();
+      this.dofPrepMat, this.dofTileMat, this.dofGatherMat, this.dofResolveMat, this.backdropMat, this.fxaaMat]) m.dispose();
     this.backdrop.geometry.dispose();
   }
 
@@ -965,8 +1014,4 @@ export class Post {
 function smoothstep(a: number, b: number, x: number): number {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
-}
-
-function fract(x: number): number {
-  return x - Math.floor(x);
 }

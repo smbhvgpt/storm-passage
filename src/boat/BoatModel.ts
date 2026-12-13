@@ -630,8 +630,11 @@ const FLOOD_AFT = 0.45; // aim: ~24 deg aft of straight down
 const FLOOD_TOE = 0.3; // and ~16 deg outboard
 const FLOOD_OUTER = 1.12; // ~64 deg half-angle
 const FLOOD_PENUMBRA = 0.5;
-/** Luminous intensity (cd) of the pair along the axis. */
-const FLOOD_CD = 400;
+/**
+ * Luminous intensity (cd) of the pair along the axis. Comfort: 400 -> 220 (~-45%) so under the ~5 pm
+ * overcast the floods read as working lamps that are on, not as the scene's main lighting.
+ */
+const FLOOD_CD = 220;
 
 /**
  * Wet-surface extras injected into the boat's physical materials:
@@ -1696,7 +1699,8 @@ export class BoatModel {
       sp.add(housing, rim, lens);
       // Parabolic reflector: a defined shaft (core ~2.8 deg, edge 4 deg) as real searchlights throw;
       // the soft stray-light skirt around it is the beam shader's and the halos' job.
-      const spot = new THREE.SpotLight(new THREE.Color(1, 0.93, 0.86), 35000, 0, 0.07, 0.3, 2);
+      // Comfort: 35000 -> 19000 (~-45%): a lamp on in daylight, not a glaring beam that drives exposure.
+      const spot = new THREE.SpotLight(new THREE.Color(1, 0.93, 0.86), 19000, 0, 0.07, 0.3, 2);
       spot.position.set(0, 0, 0.2);
       spot.target.position.set(0, 0, 10);
       sp.add(spot, spot.target);
@@ -1776,7 +1780,8 @@ export class BoatModel {
       // ~3000 K halogen flood (linear RGB): gold-white on wet paint, not candle orange.
       const col = new THREE.Color(1.0, 0.46, 0.15);
       const lp = face(new THREE.Vector3(0, 0, -0.05));
-      const lan = new THREE.SpotLight(col, 45, 0, LANTERN_OUTER, LANTERN_PENUMBRA, 2);
+      // Comfort: 45 -> 25 (~-45%): reads as a deck lamp switched on in daylight, not the key light.
+      const lan = new THREE.SpotLight(col, 25, 0, LANTERN_OUTER, LANTERN_PENUMBRA, 2);
       lan.position.copy(lp);
       lan.target.position.copy(lp).addScaledVector(aim, 6);
       lan.castShadow = true;
@@ -1788,7 +1793,7 @@ export class BoatModel {
       this.group.add(lan, lan.target);
       this.lantern = lan;
       // Light the shade throws around: the bulkhead, roof underside and deck outside the cone.
-      const spill = new THREE.PointLight(col, 45 * 0.035, 0, 2);
+      const spill = new THREE.PointLight(col, lan.intensity * 0.035, 0, 2);
       spill.position.copy(lp).addScaledVector(aim, 0.02);
       this.group.add(spill);
       this.lanternSpill = spill;

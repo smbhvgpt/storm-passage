@@ -1,5 +1,3 @@
-import { WIND_DIR } from '../config';
-
 /**
  * Synthesised storm soundscape (Web Audio, no assets).
  *
@@ -164,18 +162,20 @@ function makeDrops(ctx: BaseAudioContext, seconds: number, rate: number, plink: 
   for (let k = 0; k < count; k++) {
     const t0 = Math.floor(rng.next() * n);
     const u = rng.next();
-    const amp = 0.04 + 0.96 * u * u * u * u; // most drops faint, a few loud
+    // Comfort: flat amplitude spread (no loud outlier clicks that the ear tracks as impulses).
+    const amp = 0.15 + 0.35 * u * u;
     const pan = rng.bi() * 0.9;
     const gl = Math.cos((pan + 1) * Math.PI * 0.25);
     const gr = Math.sin((pan + 1) * Math.PI * 0.25);
     let f: number, tau: number, exLen: number;
     const tok = plink && rng.next() < 0.25;
     if (plink) {
-      f = tok ? rng.range(480, 1100) : rng.range(1400, 4500);
-      tau = tok ? rng.range(0.003, 0.007) : rng.range(0.006, 0.028);
+      // Comfort: lower, shorter rings (dull taps on wet steel, not metallic pings).
+      f = tok ? rng.range(420, 900) : rng.range(1100, 3200);
+      tau = tok ? rng.range(0.003, 0.006) : rng.range(0.004, 0.012);
       exLen = Math.max(2, Math.floor(rng.range(0.0002, 0.0007) * sr));
     } else {
-      f = rng.range(1500, 8000);
+      f = rng.range(1000, 4500); // comfort: no 5-8 kHz clicks
       tau = rng.range(0.0005, 0.0025);
       exLen = Math.max(2, Math.floor(rng.range(0.0005, 0.003) * sr));
     }
@@ -309,26 +309,27 @@ function makeHullExcite(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
 
 /**
  * Outdoor storm "space": sparse early reflections (sea surface, hull) and a diffuse tail that
- * darkens as it decays (RT60 ≈ 3 s). Stereo-decorrelated.
+ * darkens as it decays (RT60 ≈ 2 s). Stereo-decorrelated.
  */
 function makeImpulse(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
   const sr = ctx.sampleRate;
-  const n = Math.floor(3.2 * sr);
+  // Comfort: RT60 ~2 s (decay 0.3 s) and a dark start (2.5 kHz) so events don't smear or hiss.
+  const n = Math.floor(2.6 * sr);
   const buf = ctx.createBuffer(2, n, sr);
   for (let ch = 0; ch < 2; ch++) {
     const d = buf.getChannelData(ch);
     let lp = 0;
     for (let i = 0; i < n; i++) {
       const t = i / sr;
-      const env = Math.exp(-t / 0.45) * Math.min(1, t / 0.012);
-      const fc = 5500 * Math.exp(-t / 0.8) + 220;
+      const env = Math.exp(-t / 0.3) * Math.min(1, t / 0.012);
+      const fc = 2500 * Math.exp(-t / 0.8) + 220;
       const k = 1 - Math.exp((-TAU * fc) / sr);
       lp += k * (rng.bi() - lp);
       d[i] = lp * env * (0.6 + 2.4 * Math.sqrt(1 / (1 + fc / 600)));
     }
     for (let e = 0; e < 9; e++) {
       const t0 = rng.range(0.008, 0.14);
-      const amp = rng.range(0.2, 0.6) * (1 - t0 * 4);
+      const amp = rng.range(0.05, 0.15) * (1 - t0 * 4); // soft reflections, not clicks
       const s0 = Math.floor(t0 * sr);
       for (let i = 0; i < Math.floor(0.003 * sr); i++) d[s0 + i] += amp * rng.bi() * Math.exp(-i / (0.0008 * sr));
     }
@@ -423,15 +424,17 @@ function makeRumbleCurve(dur: number, bursts: number, firstStrong: boolean, slow
 // ---------------------------------------------------------------------------------------------
 
 /** Level calibration (linear gains, tuned with an offline OfflineAudioContext harness). */
+// Comfort pass: lower master, quieter/softer transients and high-frequency layers, so the storm
+// is a steady low roar with events no more than ~12-15 dB above the bed.
 const K = {
-  master: 1.0,
+  master: 0.6,
   windBody: 0.1,
-  windHiss: 0.065,
-  howl: [0.12, 0.2, 0.17, 0.12],
-  buffet: 0.07,
-  rainHiss: 0.05,
-  drops: 0.17,
-  plink: 0.1,
+  windHiss: 0.035,
+  howl: [0.06, 0.04],
+  buffet: 0.03,
+  rainHiss: 0.06,
+  drops: 0.045,
+  plink: 0.018,
   roar: 0.07,
   surf: 0.03,
   hullWash: 0.035,
@@ -439,31 +442,35 @@ const K = {
   engine: 0.08,
   clatter: 0.008,
   engRumble: 0.02,
-  churn: 0.05,
+  churn: 0.03,
   deckWash: 0.3,
   deckFizz: 0.05,
-  thump: 0.42,
-  hullExcite: 0.6,
-  slamWater: 0.28,
-  slamSpray: 0.2,
+  thump: 0.28,
+  hullExcite: 0.12,
+  slamWater: 0.1,
+  slamSpray: 0.14,
   crash: 0.28,
   thunderRumble: 0.2,
   thunderSub: 0.2,
-  thunderCrack: 0.6,
-  reverbReturn: 0.6,
+  thunderCrack: 0.25,
+  reverbReturn: 0.3,
   monsterRoar: 0.34,
   monsterSub: 0.3,
   monsterCrash: 0.24,
 };
 
 /** Rigging whistle bands at 24 m/s (Strouhal: f ≈ 0.2·U/d for d ≈ 5–15 mm wires; 310 Hz = deckhouse moan). */
-const HOWL_F = [310, 640, 905, 1370];
-const HOWL_Q = [5, 22, 28, 34];
-const HOWL_PAN = [0.0, -0.45, 0.5, -0.15];
+// Comfort: only the low moan and one soft mid band; the narrow 905/1370 Hz whistles are removed.
+const HOWL_F = [310, 640];
+const HOWL_Q = [2.5, 5];
+const HOWL_PAN = [0.0, -0.3];
 
 /** Hull/wheelhouse plate modes (Hz) and ring time constants (s). */
-const HULL_MODES = [58, 59.3, 87, 123, 171, 173.6, 236, 318, 437, 441, 590, 812, 1105, 1490];
-const HULL_TAU = [0.35, 0.35, 0.3, 0.32, 0.4, 0.4, 0.38, 0.33, 0.3, 0.3, 0.25, 0.2, 0.16, 0.12];
+// Comfort: near-unison partners (59.3, 173.6, 441 Hz) removed so modes don't beat at 1-4 Hz.
+const HULL_MODES = [58, 87, 123, 171, 236, 318, 437, 590, 812, 1105, 1490];
+const HULL_TAU = [0.35, 0.3, 0.32, 0.4, 0.38, 0.33, 0.3, 0.25, 0.2, 0.16, 0.12];
+/** Max hull-mode Q: broad, damped thuds rather than long metallic rings. */
+const HULL_Q_MAX = 28;
 
 interface PanSlot {
   panner: StereoPannerNode | null;
@@ -534,17 +541,19 @@ export class StormAudio {
   private readonly rng = new Rng(0x5eed1234 ^ Math.floor(Math.random() * 0x7fffffff));
 
   // Random walks
-  private readonly gustFast = new OU(1.8, 0.12);
-  private readonly gustSlow = new OU(9, 0.08);
-  private readonly howlWalk = [new OU(2.2, 0.6), new OU(3.1, 0.6), new OU(2.6, 0.6), new OU(1.7, 0.6)];
-  private readonly howlDetune = [new OU(1.5, 1), new OU(1.2, 1), new OU(1.9, 1), new OU(1.1, 1)];
-  private readonly buffetWalk = new OU(0.12, 0.7);
+  // Comfort: slower, smaller gusts (steady roar, ±2-3 dB on a 3-10 s timescale).
+  private readonly gustFast = new OU(3, 0.1);
+  private readonly gustSlow = new OU(9, 0.07);
+  private readonly howlWalk = [new OU(2.2, 0.6), new OU(3.1, 0.6)];
+  private readonly howlDetune = [new OU(1.5, 1), new OU(1.2, 1)];
+  // Comfort: slow, shallow buffet (no 4-8 Hz sub flutter like wind on a microphone).
+  private readonly buffetWalk = new OU(0.6, 0.3);
   private readonly swell = new OU(4, 0.25);
   private readonly surfWalk = new OU(1.6, 0.45);
   private readonly slosh = new OU(1.1, 0.5);
   private readonly gurgle = new OU(0.25, 0.5);
   private readonly rpmWobble = new OU(0.6, 1);
-  private readonly churnWalk = new OU(0.2, 0.6);
+  private readonly churnWalk = new OU(0.6, 0.6); // comfort: slower churn changes
 
   // State
   private paramAcc = PARAM_RATE;
@@ -613,7 +622,7 @@ export class StormAudio {
   setMuted(m: boolean): void {
     this.muted = m;
     const g = this.g;
-    if (g) g.mute.gain.setTargetAtTime(m ? 0 : 1, g.ctx.currentTime, 0.08);
+    if (g) g.mute.gain.setTargetAtTime(m ? 0 : 1, g.ctx.currentTime, 0.25); // gentle unmute
   }
 
   /**
@@ -656,34 +665,43 @@ export class StormAudio {
     const white = makeNoise(ctx, 7.3, 'white', rng);
     const pink = makeNoise(ctx, 9.1, 'pink', rng);
     const brown = makeNoise(ctx, 11.7, 'brown', rng);
-    const dropsFine = makeDrops(ctx, 5.3, 260, false, rng);
-    const dropsPlink = makeDrops(ctx, 6.7, 45, true, rng);
+    // Comfort: long, mutually prime loop lengths so no drop pattern audibly repeats.
+    const dropsFine = makeDrops(ctx, 17.3, 260, false, rng);
+    const dropsPlink = makeDrops(ctx, 19.7, 30, true, rng);
     const engineBuf = makeEngine(ctx, rng);
     const thumps = [makeThump(ctx, rng), makeThump(ctx, rng), makeThump(ctx, rng)];
     const hullExcite = makeHullExcite(ctx, rng);
     const ir = makeImpulse(ctx, rng);
 
-    // --- Master: mix -> glue compressor -> limiter -> soft clip (-1 dBFS ceiling) -> mute -> out
-    const mute = gain(this.muted ? 0 : 1, destination);
+    // --- Master: mix -> EQ (HP 30 Hz, -3.5 dB shelf at 5 kHz, LP 12 kHz) -> glue compressor ->
+    // limiter -> soft clip (-1 dBFS ceiling) -> mute -> out
+    // Comfort: fade the storm in over ~2-3 s instead of arriving at full level at once.
+    const mute = gain(0, destination);
+    if (!this.muted) mute.gain.setTargetAtTime(1, t0, 0.8);
     const clip = ctx.createWaveShaper();
     clip.curve = softClipCurve();
     clip.oversample = '4x';
     clip.connect(mute);
     const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -4;
-    limiter.knee.value = 1;
+    // Comfort: gentler, earlier dynamics control so slams/thunder peaks don't jump out of the bed.
+    limiter.threshold.value = -10;
+    limiter.knee.value = 6;
     limiter.ratio.value = 20;
-    limiter.attack.value = 0.001;
-    limiter.release.value = 0.15;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.3;
     limiter.connect(clip);
     const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -12;
+    comp.threshold.value = -20;
     comp.knee.value = 8;
-    comp.ratio.value = 2.5;
-    comp.attack.value = 0.012;
-    comp.release.value = 0.35;
+    comp.ratio.value = 3;
+    comp.attack.value = 0.02;
+    comp.release.value = 0.5;
     comp.connect(limiter);
-    const mix = gain(K.master, comp);
+    // Comfort EQ: no sub pressure on headphones, tamed presence/air region.
+    const masterLP = biquad('lowpass', 12000, 0.7, comp);
+    const masterShelf = biquad('highshelf', 5000, 0.7, masterLP, -3.5);
+    const masterHP = biquad('highpass', 30, 0.7, masterShelf);
+    const mix = gain(K.master, masterHP);
 
     // Reverb
     const conv = ctx.createConvolver();
@@ -706,8 +724,9 @@ export class StormAudio {
     const windBodyLP = biquad('lowpass', 500, 0.6, windBodyGain);
     loop(pink, windBodyLP);
     const windHissGain = gain(0, buses.wind);
-    const windHissBP = biquad('bandpass', 1500, 0.55, windHissGain);
-    loop(white, windHissBP);
+    // Comfort: pink (not white) noise, centred low, so the wind is a rush rather than a hiss.
+    const windHissBP = biquad('bandpass', 1100, 0.55, windHissGain);
+    loop(pink, windHissBP);
     const howlBP: BiquadFilterNode[] = [];
     const howlGain: GainNode[] = [];
     const howlIn = gain(1);
@@ -717,23 +736,23 @@ export class StormAudio {
       pan.pan.value = HOWL_PAN[i];
       pan.connect(buses.wind);
       const hg = gain(0, pan);
-      // Two cascaded band-passes: narrow resonance with steep skirts (a whistle, not a tone).
-      const bp2 = biquad('bandpass', HOWL_F[i], HOWL_Q[i] * 0.6, hg);
-      const bp1 = biquad('bandpass', HOWL_F[i], HOWL_Q[i] * 0.6, bp2);
+      // Comfort: one broad band-pass stage (a soft moan, not a narrow whistle).
+      const bp1 = biquad('bandpass', HOWL_F[i], HOWL_Q[i], hg);
       howlIn.connect(bp1);
-      howlBP.push(bp1, bp2);
+      howlBP.push(bp1);
       howlGain.push(hg);
     }
     const buffetGain = gain(0, buses.wind);
-    loop(brown, biquad('lowpass', 140, 0.7, biquad('highpass', 18, 0.7, buffetGain)));
+    loop(brown, biquad('lowpass', 140, 0.7, biquad('highpass', 35, 0.7, buffetGain))); // 35 Hz HP: no sub pumping
 
     // --- Rain
     const rainHissGain = gain(0, buses.rain);
-    loop(white, biquad('highpass', 1100, 0.6, biquad('lowpass', 9500, 0.5, biquad('peaking', 3500, 0.8, rainHissGain, 3))));
+    // Comfort: smooth hiss is the main rain layer; no 3.5 kHz presence peak, top end rolled off at 6 kHz.
+    loop(white, biquad('highpass', 900, 0.6, biquad('lowpass', 6000, 0.5, rainHissGain)));
     const dropsGain = gain(0, buses.rain);
-    loop(dropsFine, dropsGain);
+    loop(dropsFine, biquad('lowpass', 5000, 0.6, dropsGain), 0.985);
     const plinkGain = gain(0, buses.rain);
-    loop(dropsPlink, plinkGain);
+    loop(dropsPlink, biquad('lowpass', 4500, 0.6, plinkGain), 1.013);
 
     // --- Sea
     const roarGain = gain(0, buses.sea);
@@ -766,12 +785,13 @@ export class StormAudio {
     loop(pink, biquad('bandpass', 260, 0.9, churnGain));
 
     // --- Hull mode bank (persistent; slams and green water excite it)
-    const hullOut = gain(1, biquad('lowpass', 2600, 0.6, buses.fx));
-    hullOut.connect(gain(0.15, revSend));
+    // Comfort: hull is felt (lows) more than heard; 1.2 kHz LP removes the metallic ring.
+    const hullOut = gain(1, biquad('lowpass', 1200, 0.6, buses.fx));
+    hullOut.connect(gain(0.075, revSend));
     const hullIn = gain(1);
     for (let i = 0; i < HULL_MODES.length; i++) {
       const f = HULL_MODES[i];
-      const q = Math.min(220, Math.PI * f * HULL_TAU[i]);
+      const q = Math.min(HULL_Q_MAX, Math.PI * f * HULL_TAU[i]);
       // Bandpass peak gain is 1, so passed energy ∝ bandwidth: compensate by sqrt(Q).
       const mg = gain(0.11 * Math.sqrt(q) * (f < 100 ? 1.3 : f > 900 ? 0.6 : 1), hullOut);
       hullIn.connect(biquad('bandpass', f, q, mg));
@@ -781,7 +801,7 @@ export class StormAudio {
     // its spilling crest, and a sub-bass rumble felt more than heard.
     const monPan = ctx.createStereoPanner();
     monPan.connect(buses.sea);
-    monPan.connect(gain(0.25, revSend));
+    monPan.connect(gain(0.125, revSend));
     const monRoarGain = gain(0, monPan);
     const monRoarLP = biquad('lowpass', 120, 0.7, biquad('highpass', 22, 0.7, monRoarGain));
     loop(brown, monRoarLP, 0.8);
@@ -789,7 +809,7 @@ export class StormAudio {
     const monCrashBP = biquad('bandpass', 420, 0.55, monCrashGain);
     loop(pink, monCrashBP, 0.9);
     const monSubGain = gain(0, buses.sea);
-    loop(brown, biquad('lowpass', 48, 0.8, biquad('highpass', 16, 0.7, monSubGain)), 0.6);
+    loop(brown, biquad('lowpass', 65, 0.8, biquad('highpass', 35, 0.7, monSubGain)), 0.6); // 35 Hz HP: no sub pumping
 
     this.g = {
       ctx, mix, comp, limiter, mute, revSend, buses,
@@ -814,7 +834,7 @@ export class StormAudio {
     // Random walks always advance (cheap); parameters are refreshed at ~30 Hz.
     const gf = this.gustFast.step(dt, rng);
     const gs = this.gustSlow.step(dt, rng);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < HOWL_F.length; i++) {
       this.howlWalk[i].step(dt, rng);
       this.howlDetune[i].step(dt, rng);
     }
@@ -828,16 +848,17 @@ export class StormAudio {
     this.monsterWalk.step(dt, rng);
 
     const U = Math.max(0, s.wind || 0);
-    // Gusts are skewed: sharp rises, broad lulls.
-    const gust = clamp(1 + gf + gs + 0.8 * Math.max(0, gf) * Math.max(0, gf), 0.6, 1.6);
+    // Gusts are mildly skewed (rises a little sharper than lulls). Comfort: narrow range, small skew.
+    const gust = clamp(1 + gf + gs + 0.3 * Math.max(0, gf) * Math.max(0, gf), 0.85, 1.2);
     const Ueff = U * gust;
     const u = Ueff / 24;
 
     // Engine governor
     const thr = clamp(Math.abs(s.throttle || 0), 0, 1);
     const po = clamp(s.propOut || 0, 0, 1);
-    const rpmT = 750 + 1050 * thr + po * (250 + 450 * thr);
-    const tauR = rpmT > this.rpm ? (po > 0.2 ? 0.18 : 0.4) : 0.75;
+    // Comfort: small, slow rev rise when the prop lifts (no racing engine on every crest).
+    const rpmT = 750 + 1050 * thr + po * (100 + 200 * thr);
+    const tauR = rpmT > this.rpm ? (po > 0.2 ? 0.5 : 0.4) : 0.75;
     this.rpm += (rpmT - this.rpm) * (1 - Math.exp(-dt / tauR));
 
     // Green water decays
@@ -860,7 +881,7 @@ export class StormAudio {
         sl.panner = null;
         continue;
       }
-      sl.panner.pan.setTargetAtTime(this.panFor(sl.bearing) * sl.width, now, 0.06);
+      sl.panner.pan.setTargetAtTime(this.panFor(sl.bearing) * sl.width, now, 0.25); // comfort: slow re-pan
     }
 
     this.paramAcc += dt;
@@ -875,32 +896,34 @@ export class StormAudio {
     const heightSea = 1.25 - 0.45 * hk;
     const dist = s.cameraDistance ?? 20;
     this.distAtt = Math.pow(clamp(16 / Math.max(dist, 4), 0.12, 1.6), 0.9);
-    // Facing into the wind: brighter, a little louder (ear/mic pressure side).
-    const into = -Math.sin(this.lookAz + Math.atan2(WIND_DIR.z, WIND_DIR.x));
+    // High-frequency boat-borne layers never get louder than nominal when zoomed in.
+    const distHF = Math.min(1, this.distAtt);
 
     // --- Wind
-    const wA = Math.min(4, Math.pow(u, 1.6));
-    set(g.windBodyGain.gain, K.windBody * wA * heightWind);
-    set(g.windBodyLP.frequency, 200 + 380 * Math.min(u, 2));
-    set(g.windHissGain.gain, K.windHiss * Math.min(5, Math.pow(u, 2.2)) * heightWind * (1 + 0.2 * into));
-    set(g.windHissBP.frequency, (800 + 900 * Math.min(u, 2)) * (1 + 0.2 * into));
+    // Comfort: the camera-facing ('into the wind') filter/gain sweep was removed, so moving the
+    // camera never changes the wind's tone; exponents lowered so gusts swell gently.
+    const wA = Math.min(4, u);
+    set(g.windBodyGain.gain, K.windBody * wA * heightWind, 0.3);
+    set(g.windBodyLP.frequency, 250 + 250 * Math.min(u, 1.4), 0.5);
+    set(g.windHissGain.gain, K.windHiss * Math.min(3, Math.pow(u, 1.1)) * heightWind, 0.3);
+    set(g.windHissBP.frequency, Math.min(1400, 600 + 500 * u), 0.8);
     const uMean = U / 24;
-    for (let i = 0; i < 4; i++) {
-      const f = HOWL_F[i] * clamp(u, 0.3, 1.8) * (1 + 0.012 * this.howlDetune[i].x);
-      set(g.howlBP[i * 2].frequency, f, 0.08);
-      set(g.howlBP[i * 2 + 1].frequency, f, 0.08);
+    for (let i = 0; i < HOWL_F.length; i++) {
+      // Comfort: narrow pitch range and slow glide (no audible whistle sweeps).
+      const f = HOWL_F[i] * clamp(u, 0.85, 1.15) * (1 + 0.006 * this.howlDetune[i].x);
+      set(g.howlBP[i].frequency, f, 0.6);
       const open = smoothstep(-0.3, 1.0, this.howlWalk[i].x + 2.5 * (gust - 1));
-      set(g.howlGain[i].gain, K.howl[i] * open * Math.min(3, uMean * uMean) * heightWind, 0.12);
+      set(g.howlGain[i].gain, K.howl[i] * open * Math.min(3, uMean * uMean) * heightWind, 0.8);
     }
     const bf = Math.max(0, 0.4 + this.buffetWalk.x);
-    set(g.buffetGain.gain, K.buffet * Math.min(6, u * u * u) * bf * (0.75 + 0.25 * into), 0.02);
+    set(g.buffetGain.gain, K.buffet * Math.min(4, Math.pow(u, 1.5)) * bf, 0.25);
 
     // --- Rain (wind-driven: sweeps with the gusts)
     const r = clamp(s.rain || 0, 0, 1.5);
     const rainGust = 0.7 + 0.3 * gust;
     set(g.rainHissGain.gain, K.rainHiss * Math.pow(r, 0.9) * rainGust);
     set(g.dropsGain.gain, K.drops * Math.pow(r, 0.7) * rainGust);
-    set(g.plinkGain.gain, K.plink * smoothstep(0.05, 1, r) * rainGust * Math.min(1.4, this.distAtt));
+    set(g.plinkGain.gain, K.plink * smoothstep(0.05, 1, r) * rainGust * distHF);
 
     // --- Sea
     const seaA = Math.pow(clamp(U / 24, 0, 1.6), 1.5);
@@ -911,12 +934,12 @@ export class StormAudio {
     const spd = Math.max(0, s.boatSpeed || 0);
     const sl = Math.max(0.1, 1 + this.slosh.x);
     set(g.hullWashGain.gain, K.hullWash * (0.35 * seaA + Math.pow(spd / 4, 1.3)) * sl * heightSea * Math.min(1.4, this.distAtt), 0.15);
-    set(g.fizzGain.gain, K.fizz * Math.pow(spd / 5, 1.5) * sl * Math.min(1.4, this.distAtt), 0.15);
+    set(g.fizzGain.gain, K.fizz * Math.pow(spd / 5, 1.5) * sl * distHF, 0.15);
 
     // --- Green water across the deck
-    const wv = Math.pow(this.wash, 0.8) * Math.max(0.2, 1 + 0.6 * this.gurgle.x) * Math.min(1.4, this.distAtt);
-    set(g.deckWashGain.gain, K.deckWash * wv, 0.06);
-    set(g.deckFizzGain.gain, K.deckFizz * wv, 0.06);
+    const wv = Math.pow(this.wash, 0.8) * Math.max(0.2, 1 + 0.6 * this.gurgle.x);
+    set(g.deckWashGain.gain, K.deckWash * wv * Math.min(1.4, this.distAtt), 0.06);
+    set(g.deckFizzGain.gain, K.deckFizz * wv * distHF, 0.06);
     set(g.deckWashLP.frequency, 450 + 700 * clamp(this.wash, 0, 1.2), 0.1);
 
     // --- Engine
@@ -925,10 +948,10 @@ export class StormAudio {
     const load = 0.45 + 0.55 * thr - 0.3 * po * thr;
     set(g.engGain.gain, K.engine * load * this.distAtt, 0.08);
     set(g.engLP.frequency, 240 + 260 * thr + 160 * po, 0.1);
-    set(g.clatterGain.gain, K.clatter * (0.4 + 0.6 * thr) * this.distAtt, 0.1);
+    set(g.clatterGain.gain, K.clatter * (0.4 + 0.6 * thr) * distHF, 0.1);
     set(g.engRumbleGain.gain, K.engRumble * load * (rpm / ENGINE_REF_RPM) * this.distAtt, 0.1);
     const churn = (0.12 * thr + po * (0.3 + 0.7 * thr)) * Math.max(0.1, 1 + this.churnWalk.x);
-    set(g.churnGain.gain, K.churn * churn * this.distAtt, 0.04);
+    set(g.churnGain.gain, K.churn * churn * this.distAtt, 0.15);
 
     // --- Monster wave
     const mo = this.monster;
@@ -938,7 +961,7 @@ export class StormAudio {
     set(g.monSubGain.gain, K.monsterSub * Math.pow(mo.roar, 2) * mw, 0.6);
     set(g.monCrashGain.gain, K.monsterCrash * Math.pow(mo.crash, 1.2) * (0.7 + 0.3 * mw), 0.15);
     set(g.monCrashBP.frequency, 300 + 500 * mo.crash, 0.2);
-    set(g.monPan.pan, this.panFor(mo.bearing) * 0.75, 0.15);
+    set(g.monPan.pan, this.panFor(mo.bearing) * 0.6, 0.4); // comfort: narrower, slower pan
   }
 
   /** Hull slam: deep thump + hull ring + water crash, scaled by strength (0..1, up to ~1.5). */
@@ -949,8 +972,12 @@ export class StormAudio {
     const rng = this.rng;
     const now = ctx.currentTime;
     const st = clamp(strength || 0, 0, 1.5);
-    if (st < 0.02) return;
-    if (now - this.lastSlamTime < 0.12 && st < this.lastSlamStrength * 1.25) return;
+    // Comfort: weak slaps are left to the bed; at most one slam per 0.5 s, and repeats of a
+    // similar strength (e.g. scraping a landmark every frame) at most once per 1.2 s.
+    if (st < 0.35) return;
+    const since = now - this.lastSlamTime;
+    if (since < 0.5) return;
+    if (since < 1.2 && st < this.lastSlamStrength * 1.25) return;
     this.lastSlamTime = now;
     this.lastSlamStrength = st;
     const t = now + 0.005;
@@ -961,32 +988,35 @@ export class StormAudio {
     th.buffer = g.thumps[Math.floor(rng.next() * g.thumps.length)];
     th.playbackRate.value = rng.range(0.92, 1.08) * (1.05 - 0.12 * Math.min(st, 1));
     const thg = ctx.createGain();
-    thg.gain.value = K.thump * amp;
+    // Comfort: 20 ms attack ramp rounds off the impact click.
+    thg.gain.setValueAtTime(0, t);
+    thg.gain.linearRampToValueAtTime(K.thump * amp, t + 0.02);
     th.connect(thg).connect(g.buses.fx);
     th.start(t);
     this.autoDisconnect(th, thg);
 
-    // Hull ring
-    this.exciteHull(t, K.hullExcite * amp, rng.range(0.8, 1.25));
+    // Hull ring: only for strong slams (ordinary ones are just the thump and water).
+    if (st > 0.7) this.exciteHull(t, K.hullExcite * amp * smoothstep(0.7, 1.1, st), rng.range(0.8, 1.25));
 
     // Water crash at the bow / impact side
     const b = bearing ?? this.lookAz + Math.PI + rng.range(-0.6, 0.6);
-    const pan = this.makePanner(b, 0.8, t + 3);
+    const pan = this.makePanner(b, 0.6, t + 3);
     const src = ctx.createBufferSource();
     src.buffer = rng.next() < 0.5 ? g.white : g.pink;
     src.loop = true; // random start offset: loop so the envelope, not the buffer, ends it
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.Q.value = 0.6;
-    bp.frequency.setValueAtTime(2200 + 1500 * Math.min(st, 1), t);
-    bp.frequency.setTargetAtTime(650, t + 0.03, 0.25);
+    // Comfort: water body in the 0.7-1.2 kHz region (not 2-4 kHz) with a 50 ms swell-in.
+    bp.frequency.setValueAtTime(700 + 500 * Math.min(st, 1), t);
+    bp.frequency.setTargetAtTime(500, t + 0.06, 0.25);
     const eg = ctx.createGain();
     const wAmp = K.slamWater * amp;
     eg.gain.setValueAtTime(0, t);
-    eg.gain.linearRampToValueAtTime(wAmp, t + 0.012);
-    eg.gain.setTargetAtTime(0, t + 0.04, 0.15 + 0.3 * st);
+    eg.gain.linearRampToValueAtTime(wAmp, t + 0.05);
+    eg.gain.setTargetAtTime(0, t + 0.08, 0.15 + 0.3 * st);
     src.connect(bp).connect(eg).connect(pan);
-    const ws = this.sendGain(0.35);
+    const ws = this.sendGain(0.15);
     eg.connect(ws);
     const dur = 0.5 + 2.5 * st;
     src.start(t, rng.next() * 5);
@@ -1019,7 +1049,7 @@ export class StormAudio {
     const prev = this.wash;
     this.wash = Math.max(this.wash, a);
     const now = g.ctx.currentTime;
-    if (a > 0.15 && a > prev + 0.1 && now - this.lastGreenOnset > 0.6) {
+    if (a > 0.15 && a > prev + 0.1 && now - this.lastGreenOnset > 1.0) {
       this.lastGreenOnset = now;
       const ctx = g.ctx;
       const rng = this.rng;
@@ -1028,24 +1058,26 @@ export class StormAudio {
       th.buffer = g.thumps[Math.floor(rng.next() * g.thumps.length)];
       th.playbackRate.value = rng.range(0.6, 0.75);
       const thg = ctx.createGain();
-      thg.gain.value = K.thump * 0.45 * a;
+      // Comfort: softer, rounded onset thump (0.25x, 20 ms attack).
+      thg.gain.setValueAtTime(0, now);
+      thg.gain.linearRampToValueAtTime(K.thump * 0.25 * a, now + 0.02);
       th.connect(thg).connect(g.buses.fx);
       th.start(now);
       this.autoDisconnect(th, thg);
-      this.exciteHull(now, K.hullExcite * 0.25 * a, 0.55);
+      if (a > 0.6) this.exciteHull(now, K.hullExcite * 0.25 * a, 0.55);
       const src = ctx.createBufferSource();
       src.buffer = g.pink;
       src.loop = true; // random start offset: loop so the envelope, not the buffer, ends it
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(3500, now);
+      lp.frequency.setValueAtTime(2500, now);
       lp.frequency.setTargetAtTime(700, now + 0.05, 0.4);
       const eg = ctx.createGain();
       eg.gain.setValueAtTime(0, now);
       eg.gain.linearRampToValueAtTime(K.crash * 0.6 * a, now + 0.06);
       eg.gain.setTargetAtTime(0, now + 0.15, 0.6);
       src.connect(lp).connect(eg).connect(g.buses.fx);
-      const ws = this.sendGain(0.2);
+      const ws = this.sendGain(0.1);
       eg.connect(ws);
       src.start(now, rng.next() * 6);
       src.stop(now + 4);
@@ -1069,13 +1101,14 @@ export class StormAudio {
     const t0 = now + d / SPEED_OF_SOUND;
     const close = d < 1500;
     const closeness = 1 - smoothstep(150, 1500, d);
-    const level = I * Math.min(1.8, Math.pow(600 / Math.max(d, 150), 0.7));
+    const level = I * Math.min(1.2, Math.pow(600 / Math.max(d, 150), 0.7)); // comfort: rumble cap 1.2
     const dur = clamp(4.5 + d / 1400 + rng.range(0, 4) - 0.5 * closeness, 3, 12);
     const b = bearing ?? rng.range(0, TAU);
     const width = 0.9 - 0.35 * smoothstep(1000, 8000, d); // distant thunder is diffuse
-    const pan = this.makePanner(b, width, t0 + dur + 0.5);
+    // Thunder keeps its bearing from onset: panned once, not re-panned with the camera.
+    const pan = this.makePanner(b, width, t0 + dur + 0.5, false);
     pan.connect(g.buses.thunder);
-    const send = this.sendGain(close ? 0.45 : 0.75);
+    const send = this.sendGain(close ? 0.3 : 0.5);
     pan.connect(send);
 
     // Rumble: air absorption lowpasses with distance (2 cascaded lowpasses).
@@ -1134,10 +1167,12 @@ export class StormAudio {
       hp.Q.value = 0.6;
       const clp = ctx.createBiquadFilter();
       clp.type = 'lowpass';
-      clp.frequency.value = clamp(13000 * Math.pow(250 / d, 0.6), 2500, 15000);
+      // Comfort: crack top end capped at 4.5 kHz and faded in over 20 ms (no instant snap).
+      clp.frequency.value = clamp(13000 * Math.pow(250 / d, 0.6), 2500, 4500);
       clp.Q.value = 0.5;
       const cg = ctx.createGain();
-      cg.gain.value = K.thunderCrack * Math.min(1.5, I) * Math.min(2.5, Math.pow(400 / Math.max(d, 100), 0.9));
+      cg.gain.setValueAtTime(0, t0);
+      cg.gain.linearRampToValueAtTime(K.thunderCrack * Math.min(1.5, I) * Math.min(2.5, Math.pow(400 / Math.max(d, 100), 0.9)), t0 + 0.02);
       cs.connect(hp).connect(clp).connect(cg).connect(pan);
       cs.start(t0);
       this.autoDisconnect(cs, hp, clp, cg);
@@ -1163,10 +1198,11 @@ export class StormAudio {
     return Math.sin(this.lookAz - bearing);
   }
 
-  private makePanner(bearing: number, width: number, end: number): StereoPannerNode {
+  private makePanner(bearing: number, width: number, end: number, track = true): StereoPannerNode {
     const g = this.g!;
     const p = g.ctx.createStereoPanner();
     p.pan.value = this.panFor(bearing) * width;
+    if (!track) return p;
     let slot: PanSlot | null = null;
     for (let i = 0; i < this.slots.length; i++) {
       if (!this.slots[i].panner || g.ctx.currentTime > this.slots[i].end) {
@@ -1222,9 +1258,9 @@ export class StormAudio {
     const dec = rng.range(0.6, 1.4);
     const end = now + atk + dec * 5;
     const bearing = rng.range(0, TAU);
-    const pan = this.makePanner(bearing, 0.85, end);
+    const pan = this.makePanner(bearing, 0.6, end); // comfort: narrower ambient image
     pan.connect(g.buses.sea);
-    const send = this.sendGain(0.25);
+    const send = this.sendGain(0.125);
     pan.connect(send);
     const bright = Math.pow(12 / dist, 0.5);
 
@@ -1251,7 +1287,7 @@ export class StormAudio {
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.Q.value = 0.5;
-    bp.frequency.value = 1200 + 1500 * Math.min(bright, 1.2);
+    bp.frequency.value = 900 + 1000 * Math.min(bright, 1.2); // comfort: softer rush
     const fg = ctx.createGain();
     fg.gain.setValueAtTime(0, now);
     fg.gain.linearRampToValueAtTime(amp * 0.25 * bright, now + atk * 0.8);

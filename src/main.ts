@@ -63,7 +63,10 @@ let qLevel: QualityLevel = storedQuality ?? recommendedQuality;
 let Q = QUALITY[qLevel];
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(16, 1, 0.1, 20000);
+// near 0.25 (was 0.1; the closest orbit is 9 m) for 2.5x more depth precision. far stays 20 km:
+// landmark lights reach 9 km, lightning cells ~9.4 km and the ocean quadtree runs to the horizon.
+// The FOV is set per aspect by CameraRig.
+const camera = new THREE.PerspectiveCamera(46, 1, 0.25, 20000);
 
 // --- Sea ---
 const spectra = buildCascades();
@@ -95,9 +98,11 @@ for (const c of scene.children.slice(nBeforeLightning)) if ((c as THREE.Mesh).is
 const rain = new Rain(scene);
 toFxLayer(rain.object);
 rain.setOcean(sim);
-rain.intensity = 0.85;
-// Faint storm ambient for the boat's standard materials (matches lighting.skyZenith/Horizon).
-const hemi = new THREE.HemisphereLight(0x8fa3b8, 0x0c1014, 0.5);
+rain.intensity = 0.6; // comfort: was 0.85 (lighter rain veil, fewer lens drops, softer rain audio)
+// Storm ambient for the boat's standard materials (matches lighting.skyZenith/Horizon). Comfort:
+// ~5 pm overcast daylight, brighter and less blue than the old dusk (0x8fa3b8 / 0x0c1014 @ 0.5), so
+// the boat reads by daylight and the lamps are accents.
+const hemi = new THREE.HemisphereLight(0x9aa6b2, 0x1a1f24, 1.0);
 scene.add(hemi);
 
 // --- Boat ---
@@ -159,7 +164,7 @@ window.addEventListener('keydown', () => {
 // Dynamic resolution: trade pixels for a steady frame rate.
 let resScale = 1;
 // Pixel budget (per quality level): at Ultra ~2.1 MP (1080p) of HDR + 4x MSAA is what the post
-// chain and spray can afford; beyond that, motion blur and grain hide the difference far better
+// chain and spray can afford; beyond that, the soft storm image hides the difference far better
 // than the GPU hides the cost.
 function resize(): void {
   // Re-read the pixel ratio each time: moving to another monitor or zooming changes it.
@@ -248,7 +253,7 @@ if (storedQuality === null) {
       controls.gate = null;
       settings.setQuality(l, false);
       if (l !== qLevel) applyQuality(l);
-      controls.begin(); // inside the Play click / Enter: sound and pointer lock are allowed
+      controls.begin(); // inside the Play click / Enter: sound is allowed
     });
     return true;
   };
@@ -387,6 +392,10 @@ let frameNo = 0;
 let prevFlashSky = 0;
 let fpsAcc = 0;
 let fpsFrames = 0;
+// Dynamic-resolution hysteresis state (seconds over / under budget, time of the last change).
+let resOverSec = 0;
+let resUnderSec = 0;
+let resLastChange = 0;
 function frame(now: number): void {
   requestAnimationFrame(frame);
   if (!firstFrameDone) performance.mark('storm-frame1-start');
@@ -412,17 +421,28 @@ function frame(now: number): void {
         }
         resProbe = null;
       } else if (now > resHoldUntil) {
-        if (gpu > 0) {
-          if (gpu > 15 && resScale > floor) resScale = Math.max(floor, resScale - 0.08);
-          else if (gpu < 10 && resScale < 1) resScale = Math.min(1, resScale + 0.04);
-        } else if (debug.fps < 50 && resScale > floor) {
-          resProbe = { from: resScale, fps: debug.fps };
-          resScale = Math.max(floor, resScale - 0.1);
-        } else if (debug.fps > 58 && resScale < 1) {
-          resScale = Math.min(1, resScale + 0.05);
+        // Comfort: strong hysteresis so sharpness never "breathes". Count consecutive 1 s samples
+        // over / under budget; step down only after ~3 s over, up only after ~10 s under, by one
+        // 0.1 step, and at most once every 8 s (each change also reallocates the post targets).
+        const over = gpu > 0 ? gpu > 14 : debug.fps < 50;
+        const under = gpu > 0 ? gpu < 9 : debug.fps > 58;
+        resOverSec = over ? resOverSec + 1 : 0;
+        resUnderSec = under ? resUnderSec + 1 : 0;
+        if (now - resLastChange >= 8000) {
+          if (resOverSec >= 3 && resScale > floor) {
+            if (gpu <= 0) resProbe = { from: resScale, fps: debug.fps };
+            resScale = Math.max(floor, Math.round((resScale - 0.1) * 100) / 100);
+          } else if (resUnderSec >= 10 && resScale < 1) {
+            resScale = Math.min(1, Math.round((resScale + 0.1) * 100) / 100);
+          }
         }
       }
-      if (prev !== resScale) resize();
+      if (prev !== resScale) {
+        resLastChange = now;
+        resOverSec = 0;
+        resUnderSec = 0;
+        resize();
+      }
     }
     // Still slow with the resolution at its floor (or resolution not helping): offer a lower level.
     const resSpent = resScale <= Q.resFloor + 0.01 || now < resHoldUntil || !debug.autoRes;
@@ -488,7 +508,8 @@ function frame(now: number): void {
       wakeSlams.push(w);
     }
     const d = s.world.distanceTo(camera.position);
-    rig.impulse(s.strength * Math.min(1, 37 / Math.max(d, 6)) * 0.6);
+    // Raw slam strength (distance-attenuated): the rig only nods for blows above 0.6.
+    rig.impulse(s.strength * Math.min(1, 37 / Math.max(d, 6)));
     audio.slam(Math.min(1.5, s.strength), Math.atan2(s.world.x - camera.position.x, s.world.z - camera.position.z));
     // Spray reaches the lens when the camera is close and downwind of the impact.
     tmpV2.subVectors(camera.position, s.world);
@@ -574,7 +595,8 @@ function frame(now: number): void {
   ou.boatFwd.value.copy(fwd);
 
   // Camera follows the boat
-  rig.update(dt, physics.position, cpu, WIND_SPEED, fwd);
+  // Orientation + wheel: the orbit follows the steering, not the wave-driven yaw (comfort).
+  rig.update(dt, physics.position, cpu, WIND_SPEED, fwd, physics.quaternion, input.rudder);
   camera.updateMatrixWorld();
 
   // Weather (after the camera is placed, before the env capture)
@@ -593,10 +615,15 @@ function frame(now: number): void {
   spray.update(dt, camera, boatInfo);
 
   // Render
-  // The sky cubemap changes slowly except in a flash: refresh it every Q.envEvery frames, and every
-  // frame while (and just after) lightning lights the clouds.
+  // The sky cubemap changes slowly except in a flash: refresh it every Q.envEvery frames. While
+  // lightning lights the clouds, refresh every 3rd frame only (comfort: every-frame refreshes caused
+  // frame-time spikes, i.e. stutter, exactly during flashes), plus once when the flash has ended so
+  // the reflections do not keep a lit sky.
   const flashSky = lighting.flashSky.value;
-  if (Q.envEvery <= 1 || frameNo % Q.envEvery === 0 || flashSky > 1e-3 || prevFlashSky > 1e-3) env.update(renderer, camera.position);
+  const envFlash = flashSky > 1e-3 || prevFlashSky > 1e-3;
+  const envFlashEnded = flashSky <= 1e-3 && prevFlashSky > 1e-3;
+  const envDue = envFlash ? frameNo % 3 === 0 : Q.envEvery <= 1 || frameNo % Q.envEvery === 0;
+  if (envDue || envFlashEnded) env.update(renderer, camera.position);
   prevFlashSky = flashSky;
   renderer.setRenderTarget(post.hdr);
   renderer.setClearColor(0x000000, 1);

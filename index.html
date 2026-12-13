@@ -12,7 +12,7 @@
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
   body { position: fixed; inset: 0; touch-action: none; }
   #app canvas { display: block; cursor: grab; touch-action: none; }
-  #app canvas:active { cursor: grabbing; }
+  #app canvas:active, #app canvas.dragging { cursor: grabbing; }
   /* iOS: 100vh includes the hidden toolbar; the dynamic viewport is what is actually visible. */
   @supports (height: 100dvh) { #app canvas { height: 100dvh !important; } }
   .start { position: fixed; inset: 0; display: flex; align-items: flex-end; justify-content: flex-start;

@@ -1,15 +1,37 @@
 import * as THREE from 'three';
 
 /**
+ * Low sun hidden behind the overcast (~5 pm): ~12 deg above the horizon at a fixed world azimuth
+ * (bearings from +X toward +Z, as WIND_ANGLE). Called "west"; chosen off the storm's upwind side
+ * (WIND_ANGLE + PI ~ 3.5 rad) so the brighter break sits away from where most lightning is.
+ */
+const SUN_AZIMUTH = 1.9;
+const SUN_ELEVATION = (12 * Math.PI) / 180;
+
+/**
  * Shared lighting state for every custom shader (water, sky, spray, rain, deck water).
  * The boat's standard materials receive the same values through real three.js lights.
  */
 export const lighting = {
   time: { value: 0 },
-  // Ambient storm light (linear HDR): fading daylight (~6:30 pm) under a thick cloud deck, enough to
-  // read the sea around the boat while the lights and lightning still dominate.
-  skyZenith: { value: new THREE.Color(0.071, 0.087, 0.117) },
-  skyHorizon: { value: new THREE.Color(0.228, 0.29, 0.343) },
+  // Ambient storm light (linear HDR): late-afternoon daylight (~5 pm) under heavy overcast. Comfort:
+  // ~+1.2 EV over the old 6:30 pm dusk and desaturated (blue/red ~1.3 instead of ~1.6), so the sea
+  // reads clearly in daylight and the lamps and lightning are accents, not the main lighting.
+  skyZenith: { value: new THREE.Color(0.13, 0.155, 0.19) },
+  skyHorizon: { value: new THREE.Color(0.38, 0.44, 0.5) },
+  /**
+   * Low sun behind the deck: unit direction toward it, and the radiance (linear) its soft, slightly
+   * warm break adds under the cloud deck at the centre of the band (~+35% over the horizon there).
+   * No disc and no hard light: the overcast diffuses it into a broad brighter region of sky.
+   */
+  sunDir: {
+    value: new THREE.Vector3(
+      Math.cos(SUN_ELEVATION) * Math.cos(SUN_AZIMUTH),
+      Math.sin(SUN_ELEVATION),
+      Math.cos(SUN_ELEVATION) * Math.sin(SUN_AZIMUTH),
+    ),
+  },
+  sunColor: { value: new THREE.Color(1.0, 0.93, 0.85).multiplyScalar(0.17) },
   // Lightning: direction toward the flash, colour*intensity, and strike position.
   flashDir: { value: new THREE.Vector3(0, 1, 0) },
   flashColor: { value: new THREE.Color(0, 0, 0) },
@@ -39,8 +61,10 @@ export const lighting = {
   spotCos: { value: new THREE.Vector2(Math.cos(0.09), Math.cos(0.16)) },
   // Atmosphere
   // Matches the sky's horizon haze so sea and sky merge into murk instead of meeting at a line.
-  fogColor: { value: new THREE.Color(0.23, 0.294, 0.357) },
-  fogDensity: { value: 0.0011 },
+  // ~0.00075: the swell reads ~1.5x farther than before (less murk to squint through), while the
+  // distant crests still melt into the haze.
+  fogColor: { value: new THREE.Color(0.38, 0.44, 0.5) },
+  fogDensity: { value: 0.00075 },
   envMap: { value: null as THREE.Texture | null },
   windDir: { value: new THREE.Vector2(1, 0) },
   windSpeed: { value: 20 },
@@ -53,6 +77,8 @@ export const LIGHTING_GLSL = /* glsl */ `
 uniform float time;
 uniform vec3 skyZenith;
 uniform vec3 skyHorizon;
+uniform vec3 sunDir;
+uniform vec3 sunColor;
 uniform vec3 flashDir;
 uniform vec3 flashColor;
 uniform vec3 flashPos;
@@ -104,13 +130,15 @@ float lanternVis1(vec3 a, vec3 b) {
 }
 // Soft shadow: the mean of 4 taps on the lamp's wet glass (an extended ~0.4 x 0.28 m source once
 // the water film and the shade's reflections are counted), rotated per point by a hash so the
-// four steps dissolve into the grain. Works in vertex and fragment shaders alike.
+// four steps dissolve. Comfort: the hash is keyed to the BOAT-LOCAL position, so on the moving
+// boat the pattern stays put instead of re-rolling every frame (the old world-position hash
+// boiled in the lantern pool). Works in vertex and fragment shaders alike.
 float lanternVis(vec3 p) {
   vec3 a = (boatInvL * vec4(p, 1.0)).xyz;
   vec3 b = (boatInvL * vec4(lanternPos, 1.0)).xyz;
   vec3 dl = normalize(mat3(boatInvL) * lanternDir);
   vec3 gu = normalize(cross(vec3(1.0, 0.0, 0.0), dl) + vec3(0.0, 1e-4, 0.0));
-  vec3 hp = fract(p * vec3(0.1031, 0.1030, 0.0973) * 37.0);
+  vec3 hp = fract(a * vec3(0.1031, 0.1030, 0.0973) * 37.0);
   hp += dot(hp, hp.yzx + 33.33);
   float ang = 6.2831853 * fract((hp.x + hp.y) * hp.z);
   float v = 0.0;
@@ -163,6 +191,16 @@ vec3 spotLight(vec3 p, out vec3 L) {
   return spotColor * cone / (dist2 + 1.0);
 }
 
+// Azimuthal weight (0..1) of the low sun's brighter break for direction v: ~35 deg wide (FWHM) plus
+// a faint broad skirt, so the sky has a lighter side instead of a flat grey.
+float sunAzim(vec3 v) {
+  float hl = length(v.xz);
+  float da = 1.0 - dot(v.xz / max(hl, 1e-5), normalize(sunDir.xz + 1e-5));
+  float az = 0.8 * exp(-da * 14.0) + 0.2 * exp(-da * 2.5);
+  // Near vertical directions have no azimuth: fade to the azimuthal mean (~0.15).
+  return mix(0.15, az, smoothstep(0.05, 0.5, hl));
+}
+
 // Ambient sky radiance for a direction (cheap analytic version of the sky dome).
 vec3 ambientSky(vec3 n) {
   float h = n.y * 0.5 + 0.5;
@@ -170,16 +208,30 @@ vec3 ambientSky(vec3 n) {
   // Lightning: the whole cloud deck glows, brightest toward the strike.
   // Matched to the lit cloud deck the sky shader (and env cube) actually shows during a flash.
   vec3 flashGlow = vec3(0.55, 0.6, 0.78) * flashSky * 0.45 + flashColor * 0.12 * (0.15 + 0.85 * saturate1(dot(n, flashDir)));
-  return base + flashGlow * h;
+  // The low sun's brighter break: surfaces turned toward it (wave faces, foam, spray) pick up a
+  // faint, slightly warm sheen; nothing hard-lit.
+  float sf = 0.5 + 0.5 * dot(n, sunDir);
+  vec3 sunGlow = sunColor * 0.3 * sf * sf * (0.3 + 0.7 * sunAzim(n));
+  return base + flashGlow * h + sunGlow;
 }
 
 // Lightning light scattered toward the viewer by rain and spume along direction v: the low murk
-// under a strike glows, strongest looking toward it. Shared by the fog and the sky's horizon haze.
-vec3 flashInscatter(vec3 v) {
+// under a strike glows, strongest looking toward it.
+vec3 flashInscatterOnly(vec3 v) {
   vec2 a = normalize(v.xz + 1e-5);
   vec2 b = normalize(flashDir.xz + 1e-5);
   float fw = saturate1(dot(a, b));
   return vec3(0.55, 0.6, 0.75) * flashSky * (0.03 + 0.5 * fw * fw * fw) + flashColor * (0.02 + 0.06 * pow(fw, 6.0));
+}
+// The low sun's light scattered by the murk toward the viewer: the haze is brighter and a touch
+// warmer looking toward the sun (a ~35 deg wide break plus a faint wide skirt).
+vec3 sunInscatter(vec3 v) {
+  return sunColor * sunAzim(v);
+}
+// All directional in-scatter of the murk along v (lightning + low sun). Shared by the fog (applyFog,
+// Post's fog, the water's far field) and the sky's horizon haze, so sea and sky meet with no seam.
+vec3 flashInscatter(vec3 v) {
+  return flashInscatterOnly(v) + sunInscatter(v);
 }
 
 // Fog: exponential with a dense spray layer near the sea surface.

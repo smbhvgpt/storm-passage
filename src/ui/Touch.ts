@@ -11,8 +11,11 @@ export interface OrbitLike {
 const STICK_R = 56; // px: knob travel
 const DEAD_THR = 0.28; // vertical dead zone (a steering thumb drifts up and down)
 const DEAD_RUD = 0.12;
-/** Touch orbit sensitivity relative to the (pointer-locked) mouse. */
-const ORBIT_SENS = 2.6;
+/**
+ * Touch orbit sensitivity relative to the mouse drag. Comfort: was 2.6 (~0.011 rad/px), so a small
+ * thumb movement whipped the view round; ~1.3 matches the feel of the mouse.
+ */
+const ORBIT_SENS = 1.3;
 
 /**
  * Phone / tablet controls: a virtual stick at the lower left (up/down moves the throttle lever,

@@ -202,14 +202,15 @@ export class LensDrops {
       const q = this.rand();
       // Mostly small drops, a few big blobs (heavier splashes make bigger blobs).
       const r = 0.0045 + 0.017 * q * q * q + (this.rand() < 0.1 * s ? 0.018 + 0.022 * this.rand() : 0);
-      this.spawn(x, y, r, 6 + 14 * this.rand(), 0, true);
+      // Comfort: splash water evaporates / is blown off in ~2-4 s (was 6-20 s blurring the view).
+      this.spawn(x, y, r, 2 + 2 * this.rand(), 0, true);
     }
-    // Fine mist: a haze of droplets too small to refract visibly.
-    const nMist = Math.round(120 * s);
+    // Fine mist: a haze of droplets too small to refract visibly (fewer and shorter-lived: comfort).
+    const nMist = Math.round(60 * s);
     for (let i = 0; i < nMist; i++) {
       const x = this.rand() < 0.6 ? cx0 + this.gauss() * 0.35 : this.rand() * a;
       const y = this.rand() < 0.6 ? cy0 + this.gauss() * 0.3 : this.rand();
-      this.spawn(x, y, 0.005 + 0.008 * this.rand(), 2.5 + 5 * this.rand(), 1, false);
+      this.spawn(x, y, 0.005 + 0.008 * this.rand(), 1.5 + 1.5 * this.rand(), 1, false);
     }
   }
 
@@ -249,16 +250,18 @@ export class LensDrops {
     }
 
     // Rain spots: wind-driven rain is nearly horizontal, so a lens facing the wind collects it.
-    const rate = rain * this.rainScale * (0.15 + 5 * facing * facing * windK);
+    // Comfort: ~3x fewer spots than before (0.15 + 5 f^2 k): lens water should come mainly from
+    // slams and spray (addSplash), not a steady build-up that keeps the view smeared.
+    const rate = rain * this.rainScale * (0.05 + 1.5 * facing * facing * windK);
     this.rainAcc += rate * dt;
     while (this.rainAcc >= 1) {
       this.rainAcc -= 1;
       const q = this.rand();
       const r = 0.004 + 0.016 * q * q;
       if (r < 0.005 && this.rand() < 0.5) {
-        this.spawn(this.rand() * this.aspect, this.rand(), 0.005 + 0.005 * this.rand(), 2 + 4 * this.rand(), 1, false);
+        this.spawn(this.rand() * this.aspect, this.rand(), 0.005 + 0.005 * this.rand(), 1.5 + 1.5 * this.rand(), 1, false);
       } else {
-        this.spawn(this.rand() * this.aspect, this.rand(), r, 5 + 15 * this.rand(), 0, true);
+        this.spawn(this.rand() * this.aspect, this.rand(), r, 2 + 2 * this.rand(), 0, true);
       }
     }
 
@@ -270,11 +273,12 @@ export class LensDrops {
       this.age[i] += dt;
       const r = this.pr[i];
       const k = this.kind[i];
-      // Evaporation / being blown off: fade in the last 25% of life (the drop flattens).
+      // Evaporation / being blown off: fade over the second half of life (the drop flattens), so a
+      // 2-4 s drop thins out gradually instead of popping.
       const life = this.life[i];
       const ag = this.age[i];
       const fadeIn = Math.min(1, ag / 0.06);
-      const fadeOut = 1 - smooth(life * 0.7, life, ag);
+      const fadeOut = 1 - smooth(life * 0.5, life, ag);
       this.amp[i] = fadeIn * fadeOut;
 
       let tvx = 0;
@@ -314,7 +318,7 @@ export class LensDrops {
           const inv = 1 / moved;
           const nr = Math.cbrt(Math.max(r * r * r - rt * rt * rt, 1e-12));
           this.pr[i] = nr;
-          this.spawn(this.px[i] - dx * inv * r * 1.1, this.py[i] - dy * inv * r * 1.1, rt, 2.5 + 5 * this.rand(), 2, false);
+          this.spawn(this.px[i] - dx * inv * r * 1.1, this.py[i] - dy * inv * r * 1.1, rt, 1.5 + 1.5 * this.rand(), 2, false);
         }
         // Coalescence with drops ahead on the path.
         if (moved > 1e-6) this.absorbAhead(i, dx, dy);
@@ -341,7 +345,9 @@ export class LensDrops {
       d[i * 4] = this.px[i];
       d[i * 4 + 1] = this.py[i];
       d[i * 4 + 2] = this.pr[i];
-      d[i * 4 + 3] = this.amp[i] * (this.kind[i] === 1 ? 0.55 : 1);
+      // Mist amplitude 0.3 (was 0.55): the composite mixes in mist * 0.75, so a lone mist patch now
+      // softens the view by at most ~0.25 instead of ~0.4 (comfort: no milky blotches).
+      d[i * 4 + 3] = this.amp[i] * (this.kind[i] === 1 ? 0.3 : 1);
       v[i * 3] = this.vx[i];
       v[i * 3 + 1] = this.vy[i];
       // z = mist flag * 2 + seed (the seed shapes the drop's irregular contact line).
@@ -432,7 +438,7 @@ export class LensDrops {
       if (ox * ox + oy * oy < rr * rr) {
         r = Math.min(Math.cbrt(r * r * r + rj * rj * rj), 0.06);
         this.pr[i] = r;
-        this.life[i] = Math.max(this.life[i], this.age[i] + 3);
+        this.life[i] = Math.max(this.life[i], this.age[i] + 2);
         // Kill j: mark for removal by expiring it.
         this.life[j] = 0;
         this.pr[j] = 0.0001;

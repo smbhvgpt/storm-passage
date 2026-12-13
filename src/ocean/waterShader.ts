@@ -580,19 +580,36 @@ void main() {
   float NdV = clamp(dot(N, V), 1e-3, 1.0); // >1 by rounding would make pow(1-NdV, 5) NaN
   float F = 0.02 + 0.98 * pow(1.0 - NdV, 5.0);
   // Lamp glitter: the lamp lobes are made of individual capillary-facet glints, not a satin band.
-  // A fine cellular field (A channel: histogram-equalised, so E[a^10] = 1/11 and the sparkle keeps
-  // the lobe's mean energy) picks which facets flash; it is keyed to the local facet normal (so it
-  // crawls as the waves move) and re-rolls at 12 Hz. Where facets are unresolved it fades back to
-  // the smooth lobe. (Lightning is not a point source here: the lit cloud deck is in the env map.)
+  // A fine cellular field (A channel: histogram-equalised, so E[a^4] = 1/5 and the sparkle keeps
+  // the lobe's mean energy) picks which facets flash; it is keyed to world position and the local
+  // facet normal (so it crawls with the waves). Comfort: it used to re-roll at 12 Hz with a pow-10
+  // contrast (hard per-pixel twinkle); now two fixed patterns cross-fade at 1 Hz with a gentler
+  // pow-4. Where facets are unresolved it fades back to the smooth lobe.
+  // (Lightning is not a point source here: the lit cloud deck is in the env map.)
   float fpA = length(dFdx(vWorld.xz)), fpB = length(dFdy(vWorld.xz));
-  vec2 gq = vWorld.xz * 0.35 + slope * 1.7 + fract(vec2(0.37, 0.61) * floor(time * 12.0)) * 7.0;
-  float gn = textureLod(foamTex, gq, 0.0).a;
-  float sparkle = pow(gn, 10.0) * 11.0;
+  vec2 gq = vWorld.xz * 0.35 + slope * 1.7;
+  float gT = time * 1.0;
+  float gPh = mod(floor(gT), 64.0);
+  vec2 gO0 = fract(vec2(0.37, 0.61) * gPh) * 7.0;
+  // (mod: the 63 -> 0 wrap must land on the same offset the next second starts from, or the whole
+  // glitter pattern pops once every 64 s.)
+  vec2 gO1 = fract(vec2(0.37, 0.61) * mod(gPh + 1.0, 64.0)) * 7.0;
+  float gn0 = textureLod(foamTex, gq + gO0, 0.0).a;
+  float gn1 = textureLod(foamTex, gq + gO1, 0.0).a;
+  float gX = smoothstep(0.0, 1.0, fract(gT));
+  float sparkle = mix(gn0 * gn0 * gn0 * gn0, gn1 * gn1 * gn1 * gn1, gX) * 5.0;
   // A pixel averages ~(footprint / facet area) independent glints, so the twinkle contrast falls as
   // 1/sqrt(N) (facet cells ~7 cm: ~0.005 m^2): strong at the boat, a smooth lobe far away.
   float sk = min(0.9, sqrt(0.005 / max(fpA * fpB, 1e-6)));
   vec3 spec = (ggxSpec(N, V, Ll, rough, radL, 0.02) + ggxSpec(N, V, Ls, rough, radS, 0.02)
              + ggxSpec(N, V, Lf, rough, radF, 0.02) + sNav) * mix(1.0, sparkle, sk);
+  // Comfort: soft-cap specular luminance at a few times display white (linear ~4), so a single
+  // sub-pixel facet can't spike to hundreds and flicker pixel by pixel as the waves move.
+  {
+    const float SPEC_CAP = 4.0;
+    float sl = dot(spec, vec3(0.2126, 0.7152, 0.0722));
+    if (sl > 1e-5) spec *= SPEC_CAP * (1.0 - exp(-sl / SPEC_CAP)) / sl;
+  }
 
   vec3 amb = ambientSky(N);
   // Diffuse sky light from the same env cube the water reflects (its 2x2-per-face mip is a
@@ -628,7 +645,8 @@ void main() {
   vec3 eFlash = flashColor * (0.25 + 0.75 * NdLf) / PI;
   vec3 eLights = (radL * NdLl + radS * NdLs + radF * NdLfl + eNav) / PI;
   // Light scattered back out of the water column (dark green-blue storm water, ~1.5%).
-  vec3 scatterAlbedo = vec3(0.005, 0.016, 0.018);
+  // (Nudged toward a dark teal-green from (0.005, 0.016, 0.018) so the 5 pm sea body reads a touch.)
+  vec3 scatterAlbedo = vec3(0.005, 0.021, 0.021);
   vec3 body = scatterAlbedo * (ambE * 1.6 + eFlash + eLights);
   // Subsurface glow only through thin, compressed, high crests.
   // (Height over the packets' own swell: a 30 m monster face is not a thin crest; only its lip is.)
@@ -698,13 +716,14 @@ void main() {
   // neighbouring crests hide much of the bright low sky from foam in the troughs and on the faces;
   // only the crests see the whole dome. (Lit by sky alone, foam must read as dull grey froth, not
   // as an emissive white sprite.)
-  float skyVisF = mix(0.55, 1.0, smoothstep(-2.5, 2.5, vHeight));
+  float skyVisF = mix(0.62, 1.0, smoothstep(-2.5, 2.5, vHeight));
   vec3 foamLight = ambEf * skyVisF + flashColor * (0.15 + 0.85 * NfLf) / PI
                  + radL * (0.2 + 0.8 * NfLl) / PI
                  + radS * (0.2 + 0.8 * NfLs) / PI
                  + radF * (0.2 + 0.8 * NfLfl) / PI
                  + eNavF / PI;
-  vec3 foamCol = foamAlb * vec3(0.97, 0.99, 1.0) * foamLight;
+  // Neutral white froth (was tinted 0.97/0.99/1.0 blue) so crest foam reads white, not grey-blue.
+  vec3 foamCol = foamAlb * foamLight;
   // Foam is wet: its water film mirrors the sky (blurred by the froth relief) with the same
   // Fresnel rise toward grazing as the sea, so froth seen low reads as glossy, not as matte snow.
   vec3 Rf = reflect(-V, Nf);

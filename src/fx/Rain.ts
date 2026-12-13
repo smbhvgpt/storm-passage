@@ -2,13 +2,12 @@ import * as THREE from 'three';
 import { LIGHTING_GLSL, lighting } from '../render/lighting';
 import { SEED, WIND_DIR, WIND_SPEED } from '../config';
 import type { OceanSim } from '../ocean/OceanSim';
-import { flashState } from './flashState';
 
 /**
  * Heavy wind-driven night rain.
  *
- * - Drops: ~58k motion-blurred streaks in three nested camera-centred wrapping boxes (12 / 30 / 70 m),
- *   so density is highest near the lens, plus a 16 m box anchored in the deck flood's cone so the
+ * - Drops: ~23k motion-blurred streaks in three nested camera-centred wrapping boxes (12 / 30 / 70 m),
+ *   (comfort: ~1 drop/m^3 near the lens, faded in from 1.5-4 m so no defocused discs cross it), plus a 16 m box anchored in the deck flood's cone so the
  *   boat's lights always show hatching rain around it, however far the camera is. Positions are a pure function of per-instance seeds,
  *   the rain clock and the integrated wind drift (uniforms), so no buffers are touched per frame.
  *   Each streak is the drop's path during a 1/50 s shutter relative to the moving camera, expanded
@@ -16,7 +15,8 @@ import { flashState } from './flashState';
  *   Lighting: per-drop single scattering of the lantern, searchlight, lightning and sky through a
  *   water-drop phase function (strong forward lobe + rainbow-angle glint).
  *   Lamp light (lantern, searchlight) only resolves into streaks on the nearest and boat-anchored
- *   layers; farther drops hand that energy to the volumetric beam and the lamp halos. Return strokes freeze drops into dots on faint streaks.
+ *   layers; farther drops hand that energy to the volumetric beam and the lamp halos. (No stroke-freeze
+ *   dots: they strobed with the lightning.)
  * - Curtains: a dozen huge ragged veils 0.25-2.5 km out, drifting with the wind. They absorb and
  *   scatter (premultiplied "over"): in ambient light they only dim the brighter horizon behind them;
  *   lightning lights them up.
@@ -27,16 +27,18 @@ import { flashState } from './flashState';
 
 const SHUTTER = 1 / 50;
 const LAYERS = [
-  { box: 12, count: 18000, anchored: false, beam: false },
-  { box: 30, count: 11000, anchored: false, beam: false },
-  { box: 70, count: 13000, anchored: false, beam: false },
+  // Comfort: the near box was ~10 drops/m^3 (25x a calm reference) and filled the lens with streaks.
+  // ~1.2/m^3 near the lens now; the sense of rain comes from the mid/far layers and the curtains.
+  { box: 12, count: 2000, anchored: false, beam: false },
+  { box: 30, count: 5000, anchored: false, beam: false },
+  { box: 70, count: 6500, anchored: false, beam: false },
   // Boat-anchored layer: drops in the deck lantern's cone, wherever the camera is (box centred on uAnchor).
   // Larger than the lit cone and faded radially, so the lit rain thins out instead of ending in a box face.
-  { box: 16, count: 11000, anchored: true, beam: false },
+  { box: 16, count: 2500, anchored: true, beam: false },
   // Flood volume: the mast work flood lights rain (and torn spume flecks) through a ~25 m cone down to
   // the sea, so lit drops sit at every depth around the boat, not in one block. Only drops inside the
   // cone are drawn (box > 30 m marks this layer; centred on uAnchor2).
-  { box: 46, count: 30000, anchored: true, beam: false },
+  { box: 46, count: 5000, anchored: true, beam: false },
 ];
 /** Share of the flood-volume layer that are torn spume flecks (flat, fast, low over the sea). */
 const FLECK_SHARE = 0.035;
@@ -45,7 +47,7 @@ const FLECK_SHARE = 0.035;
  * searchlight beam, so the near beam is full of resolved streaks whatever the camera distance.
  * Only drops inside the cone are drawn (the rest are culled in the vertex shader).
  */
-const BEAM_COUNT = 11000;
+const BEAM_COUNT = 2200;
 const BEAM_HALF = { x: 4.2, y: 4.2, z: 17 };
 const BEAM_START = 1.0;
 LAYERS.push({ box: 0, count: BEAM_COUNT, anchored: false, beam: true });
@@ -75,8 +77,6 @@ uniform float uAperture;
 uniform float uGain;
 uniform float uAmbient;
 uniform float uLampCap;
-uniform float uStrokeFrac;
-uniform float uStrokePhase;
 uniform vec3 uBeamCtr;   // centre of the beam-anchored box
 uniform mat3 uBeamAx;    // its axes (columns: right, up, along the beam)
 uniform vec3 uBeamHalf;  // its half extents (m)
@@ -86,8 +86,6 @@ out float vAlong;
 out float vLen;
 out float vHw;
 out vec3 vRad;
-out vec3 vRadF;
-out float vDot;
 out float vSeedR;
 
 uint pcgR(uint v) {
@@ -202,6 +200,9 @@ void main() {
     vec3 en = abs(wpos - uCam) / 6.0;
     fade *= smoothstep(0.7, 1.0, max(en.x, max(en.y, en.z)));
   }
+  // Comfort: nothing closer than ~1.5 m, fading in to full by 4 m. Drops right at the lens were
+  // drawn as huge defocused discs sweeping across the view.
+  fade *= smoothstep(1.5, 4.0, length(wpos - cameraPosition));
 
   // Per-drop randomness: turbulent velocity (gusts and eddies smaller than the wind field), a
   // heavy-tailed brightness (drop size, oscillation, glints near the rainbow and glory angles)
@@ -209,8 +210,9 @@ void main() {
   uint rs = pcgR(uint(gl_InstanceID) * 2654435761u + 12345u);
   float g1 = u01(rs), g2 = u01(rs), g3 = u01(rs), g4 = u01(rs), g5 = u01(rs);
   float gn = sqrt(-2.0 * log(max(g1, 1e-6))) * cos(6.2831853 * g2);
-  // Heavy-tailed brightness (lognormal, sigma 1.2, unit mean): most drops faint, a few glint hard.
-  float bv = exp(1.2 * gn - 0.72);
+  // Mildly varied brightness (lognormal, sigma 0.55, unit mean). Comfort: sigma 1.2 made a few
+  // drops glint hard against the dark sea, a constant sparkle the eye kept chasing.
+  float bv = exp(0.55 * gn - 0.15125);
   float wsp = length(uWind);
   // Velocity: the correlated gust/eddy field shared by neighbouring drops, plus a little per-drop
   // scatter (drop size, wake shedding).
@@ -288,11 +290,9 @@ void main() {
   float lampK = (box < 13.0 || anchored || beamL) ? 1.0 : mix(0.12, 0.8, fw);
   vec3 rad = beamL ? vec3(0.0) : Ea * kS * rep * bv;
   vec3 radLamp = El * kS * lampK * bv;
-  // Lightning: the sub-millisecond return stroke freezes each drop into a dot; the slower channel
-  // glow and the cloud light stay streaked.
-  vec3 radFl = beamL ? vec3(0.0) : Ef * kS * rep;
-  rad += radFl * (1.0 - uStrokeFrac);
-  vec3 radF = radFl * uStrokeFrac;
+  // Lightning lights the drops as ordinary (streaked) light. Comfort: the return-stroke 'freeze into
+  // dots' toggled every drop's shape at the stroke rate, a whole-frame strobe; removed.
+  rad += beamL ? vec3(0.0) : Ef * kS * rep;
 
   // ---- Screen-space streak ----
   vec4 ch = projectionMatrix * vec4(hv, 1.0);
@@ -315,7 +315,6 @@ void main() {
   float att = fade * exp(-length(wpos - cameraPosition) * fogDensity);
   float scr = sub * defoc * att;
   rad *= scr;
-  radF *= scr;
   radLamp *= sub * att;
   // No single streak may outshine the beam around it by much (hard white needles = starfield).
   // The cap applies to the drop as if in focus; defocus then spreads that energy into a dim disc.
@@ -325,7 +324,8 @@ void main() {
   float sharp = smoothstep(0.1, 0.5, max(dpx, 1.0) / wpx);
   // Soft saturation instead of a hard clip, so the 1/r^2 gradient toward the lamp survives; the
   // brightest drops (bv tail) may sparkle a little above the cap.
-  float capL = uLampCap * (1.0 + 12.0 * fw * sharp) * max(1.0, bv * 0.6);
+  // (Comfort: the in-beam boost was 12x, which made needle-bright sparkles up the searchlight.)
+  float capL = uLampCap * (1.0 + 3.0 * fw * sharp) * max(1.0, bv * 0.6);
   radLamp *= 1.0 / (1.0 + mL / capL) * defoc * mix(0.15 + 0.6 * fw, 1.0, sharp);
   rad += radLamp;
 
@@ -340,9 +340,6 @@ void main() {
   vHw = hw;
   vRad = rad;
   vSeedR = g4;
-  vDot = uStrokePhase * lpx;
-  // Dot of width ~hw carrying the energy of a full streak (lpx + hw long).
-  vRadF = radF * (lpx + hw) / (hw * 1.7725);
 }`;
 
 const DROP_FRAG = /* glsl */ `
@@ -351,8 +348,6 @@ in float vAlong;
 in float vLen;
 in float vHw;
 in vec3 vRad;
-in vec3 vRadF;
-in float vDot;
 in float vSeedR;
 layout(location = 0) out vec4 outColor;
 void main() {
@@ -361,8 +356,7 @@ void main() {
   // A falling drop oscillates and tumbles: its streak brightens and dims along its length.
   float ph = vAlong / max(vLen + vHw, 1.0);
   ends *= 1.0 + 0.35 * sin(6.2831853 * (ph * (1.0 + 2.0 * vSeedR) + vSeedR * 4.0));
-  float x = (vAlong - vDot) / vHw;
-  vec3 col = vRad * ends + vRadF * exp(-x * x);
+  vec3 col = vRad * ends;
   outColor = vec4(col * across, 1.0);
 }`;
 
@@ -522,7 +516,9 @@ void main() {
   float span = uInside > 0.5 ? uLen : min(2.2 * z * uTanO / max(sinA, 0.04), uLen);
   // Never below the deepest troughs; the wave surface itself ends the march below.
   if (rd.y < -1e-4) span = min(span, max((ro.y + rd.y * t0 + 4.5) / -rd.y, 0.0));
-  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + 0.618034 * floor(time * 60.0));
+  // Comfort: fixed spatial jitter (no time term). Re-rolling it at 60 Hz made the brightest thing on
+  // screen boil with per-pixel noise.
+  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   const int STEPS = 32;
   float dt = span / float(STEPS);
   // Inside the cone the integrand is dominated by the 1/r^2 of the lamp and by the forward lobe
@@ -586,7 +582,8 @@ void main() {
     // passing sheets of rain and spray, it is not a smooth cone of fog).
     vec3 sf = vec3(dot(xp, wd3) * 0.42, xp.y * 0.95 + time * 0.9, dot(xp, cr3) * 1.15);
     float m2 = vn3(sf) * 0.62 + vn3(sf * vec3(2.3, 2.1, 2.6) + 3.1) * 0.38;
-    med *= mix(0.5, 1.5, smoothstep(0.3, 0.72, m2));
+    // (Comfort: amplitude halved; these filaments stream through at wind speed and read as flicker.)
+    med *= mix(0.75, 1.25, smoothstep(0.3, 0.72, m2));
     // Dense spume / spindrift layer hugging the sea surface; over breaking crests the wind tears
     // it into a thick, ragged plume several metres high (a beam hitting a crest lights the spume
     // and spray above it as a soft glowing cloud, not just a line on the water).
@@ -652,7 +649,7 @@ export class Rain {
   /** Length (m) over which the searchlight beam glow is integrated (extinction fades it well before). */
   beamLength = 260;
   /** Per-streak cap on lamp-lit rain radiance (linear), so near drops in the beam stay a texture. */
-  lampStreakCap = 3.0;
+  lampStreakCap = 1.0; // comfort: was 3.0 (lamp-lit near streaks glinted hard)
   /** Gain on lamp light scattered by resolved streaks (near and boat-anchored layers). */
   lampGain = 6;
   /** Gain on mast-flood light scattered by resolved streaks (flood-volume and near layers). */
@@ -661,7 +658,7 @@ export class Rain {
    * The camera boat's own deck light (cd), ~3 m above and 2 m behind the lens: it lights only the
    * drops within a few metres of the camera (soft out-of-focus streaks), nothing in the scene.
    */
-  cameraBoatLight = 60;
+  cameraBoatLight = 20; // comfort: was 60 (bright soft streaks crossing right in front of the lens)
   /** Gain on searchlight light scattered by the beam-anchored drop layer (0 hides it). */
   beamDropGain = 0.5;
   private sim: OceanSim | null = null;
@@ -745,11 +742,10 @@ export class Rain {
         uFocus: { value: 18 },
         // Entrance pupil (m): ~f/2.2 at 55 mm, so drops near the lens are soft discs, not hairlines.
         uAperture: { value: 0.025 },
-        uGain: { value: 13 },
+        // Comfort: was 13; a typical streak now adds only a few percent over the background.
+        uGain: { value: 6 },
         uAmbient: { value: 1 },
-        uLampCap: { value: 3.0 },
-        uStrokeFrac: { value: 0 },
-        uStrokePhase: { value: 0.5 },
+        uLampCap: { value: 1.0 },
         uBeamCtr: { value: new THREE.Vector3(0, -1e4, 0) },
         uBeamAx: { value: new THREE.Matrix3() },
         uBeamHalf: { value: new THREE.Vector3(BEAM_HALF.x, BEAM_HALF.y, BEAM_HALF.z) },
@@ -916,8 +912,6 @@ export class Rain {
       (u.uBeamCtr.value as THREE.Vector3).copy(lighting.spotPos.value).addScaledVector(sd, BEAM_START + BEAM_HALF.z);
       u.uBeamGain.value = this.beamDropGain;
     }
-    u.uStrokeFrac.value = flashState.strokeFrac;
-    u.uStrokePhase.value = flashState.strokePhase;
     u.uClock.value = this.clock;
     u.uFocus.value = this.focusDistance;
     const k = THREE.MathUtils.clamp(this.intensity, 0, 1);

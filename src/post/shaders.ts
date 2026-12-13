@@ -109,7 +109,8 @@ void main() {
   float ext = 0.04 * zc + 0.05;
   float wsum = 1.0 / lc;
   vec3 acc = cc.rgb * wsum;
-  float jit = ign(gl_FragCoord.xy + frameIndex * 5.588238) - 0.5;
+  // Comfort: a fixed per-pixel pattern (no frameIndex term), so the blur never "boils" frame to frame.
+  float jit = ign(gl_FragCoord.xy) - 0.5;
   for (int i = 0; i < TAPS; i++) {
     float t = (float(i) + 0.5 + jit) / float(TAPS) - 0.5; // -0.5 .. 0.5 along the blur
     vec2 suv = vUv + vc * t;
@@ -165,7 +166,8 @@ void main() {
   // below the horizon, so geometry fogged by applyFog() still converges on it.
   // flashMurk (Sky.ts): the murk's own glow under the lit deck, part of the sky's horizon haze.
   vec3 murk = flashMurk(dir);
-  vec3 fc = fogColor + (flashInscatter(dir) + murk) * flashVeilHaze(dir, camPos);
+  // The low sun's haze stays outside the veil factor (as in Sky.ts), so it does not jump per strike.
+  vec3 fc = fogColor + sunInscatter(dir) + (flashInscatterOnly(dir) + murk) * flashVeilHaze(dir, camPos);
   // The lightning-lit rain curtains (Sky.ts flashCurtain) are part of the murk's far-field colour.
   // The sky carries them already, and the water shader converges its far field on the sky's horizon
   // (env map), so the distant sea has them too; here they only set what denser murk tends toward.
@@ -195,13 +197,17 @@ void main() {
     float Tl = exp(-max(dist - 80.0, 0.0) * fogDensity * extra * lowHaze);
     col = max(fc + (col - fc) * Tl, vec3(0.0));
   }
-  if (fogStruct > 0.0 && dist > 20.0) {
-    // March from 20 m to the surface (geometry) or through ~700 m of murk (sky, where the deck
-    // hides behind it anyway).
+  // Comfort: the structure is skipped on sky pixels (the sky has its own clouds; a per-pixel march
+  // there read as noise over the brightest part of the frame) and faded out toward the horizon so the
+  // far sea meets the plain sky without a seam.
+  float structFade = 1.0 - smoothstep(1000.0, 2500.0, dist);
+  if (fogStruct > 0.0 && dist > 20.0 && !skyPx && structFade > 0.0) {
+    // March from 20 m to the surface.
     float t0 = 20.0;
-    float t1 = skyPx ? 700.0 : min(dist, 2500.0);
+    float t1 = min(dist, 2500.0);
     float dt = (t1 - t0) / 5.0;
-    float j = ignF(gl_FragCoord.xy + frameIndex * 5.588238);
+    // Spatially stable jitter (no frameIndex term): the pattern does not re-randomise every frame.
+    float j = ignF(gl_FragCoord.xy);
     vec2 wd = normalize(windDir + 1e-5);
     vec2 wp = vec2(-wd.y, wd.x);
     float tauX = 0.0;
@@ -225,9 +231,10 @@ void main() {
       tauX += fogDensity * ((mRain - 1.0) + 4.0 * exp(-hh / 9.0) * (mSheet - 1.0)) * dt;
     }
     float T = exp(-tauX * fogStruct);
-    // Clear gaps may lift the murk on nearby geometry, but must not sharpen the distant swell back
-    // out of it (that is what draws the far crests as a ridge line).
-    T = skyPx ? clamp(T, 0.5, 1.3) : clamp(T, 0.3, mix(1.5, 1.0, smoothstep(150.0, 400.0, dist)));
+    // Comfort: a narrow range (0.75-1.25) so the bands only shade the murk gently instead of
+    // punching high-contrast blotches; clear gaps must not sharpen the distant swell back out of it.
+    T = clamp(T, 0.75, mix(1.25, 1.0, smoothstep(150.0, 400.0, dist)));
+    T = mix(1.0, T, structFade);
     col = max(fc + (col - fc) * T, vec3(0.0));
   }
   outColor = vec4(col, 1.0);
@@ -304,10 +311,9 @@ void main() {
   float L = clamp(lumOf(c * 0.25), 1e-4, 1e4);
   if (isnan(L) || isinf(L)) L = 1e-4; // never let a bad pixel wreck the metering
   vec2 d = (vUv - 0.5) * vec2(1.6, 1.0);
-  float w = 0.35 + exp(-dot(d, d) * 5.0); // centre-weighted average metering
-  // Expose for the lit subject: lit surfaces (deck under the flood, lamp-lit spray) count extra, so a
-  // small boat in a wide shot still drives the meter instead of the empty murk around it.
-  w *= 1.0 + 3.0 * smoothstep(log(0.08), log(2.0), log(L));
+  // Mild centre weighting only. Comfort: no extra weight for lamp-lit pixels; that pulled the
+  // exposure down whenever a lamp came into view and crushed the sea around it.
+  float w = 0.6 + 0.4 * exp(-dot(d, d) * 4.0);
   outColor = vec4(log(L) * w, w, 0.0, 1.0);
 }
 `;
@@ -363,18 +369,16 @@ void main() {
     a = prev.r + (target - prev.r) * (1.0 - exp(-dt / tau));
   }
   float L = exp(a);
-  // Night-camera key: a camera at night exposes for the lit subject and lets the ambient fall
-  // toward the noise floor; the mid-grey target sinks steeply for dark scenes, and gain is capped
-  // like a sensor's maximum ISO.
-  // The key sinks with the scene (exponent 0.65): the ambient murk sits ~2.5 stops under mid-grey
-  // instead of being gained up to a flat grey where sky equals sea.
-  float key = clamp(0.18 * pow(L / 0.6, 0.65), 0.009, 0.18);
+  // Comfort: a fixed mid-grey key (no night-camera key that sinks with the scene). Together with the
+  // narrow exposure clamp (minExposure/maxExposure = base exposure +-0.6 EV, set in Post.ts) the
+  // auto-exposure only trims a well-exposed image instead of pumping it.
+  const float key = 0.16;
   float dip = prev.a;
   if (dipMax < 0.0 && manualExposure <= 0.0) {
     float overEV = (measured - a) * 1.442695;
     float goal = dipArm > 0.5 ? clamp(-dipGain * (overEV - dipHeadroom), dipMax, 0.0) : 0.0;
     if (goal < dip) dip += (goal - dip) * (1.0 - exp(-dt / max(dipTau, 1e-3)));
-    else if (dipHold < 0.5) dip *= exp(-dt / 0.7);
+    else if (dipHold < 0.5) dip *= exp(-dt / 0.4); // comfort: quick, gentle recovery (~0.4 s)
   } else {
     dip = 0.0;
   }
@@ -439,9 +443,11 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------------------------
-// Final composite: lens drops -> lateral CA -> bloom/veil/halation/starburst -> exposure ->
-// vignette -> photon noise -> white balance + per-channel soft clip -> ACES (Hill fit) ->
-// black pedestal + read noise -> sRGB -> dither.
+// Final composite: lens drops -> lateral CA -> bloom/veil/halation/starburst -> broad haze glow ->
+// exposure -> vignette -> white balance + per-channel soft clip -> ACES (Hill fit) -> sRGB ->
+// static luma dither. Comfort: no film grain, sensor noise or rolling-shutter tear (they made the
+// image "boil" and flicker); the only noise is a fixed +-1 code luma dither against banding.
+// A = display luma (for the FXAA pass) when lumaAlpha > 0.5.
 export const COMPOSITE_FRAG = /* glsl */ `
 precision highp float;
 uniform sampler2D tScene;
@@ -457,7 +463,9 @@ uniform sampler2D tAvg;     // 1x1 frame-average radiance
 uniform float ghostAmount;
 uniform float veilGlobal;
 uniform sampler2D tAdapt;   // 1x1 exposure state
-uniform sampler2D tAdaptPrev; // previous frame's exposure state (rolling shutter)
+uniform sampler2D tHaze;    // wide bloom level (1/16 res upsample): soft storm haze
+uniform float hazeMix;      // energy-conserving mix toward tHaze (0 = off)
+uniform float lumaAlpha;    // 1: write display luma to A (FXAA follows), 0: A = 1
 uniform vec2 dropTexel;
 uniform sampler2D tDrops;   // RG = drop surface gradient, B = drop mask, A = mist
 uniform vec2 resolution;
@@ -467,16 +475,12 @@ uniform float halation;
 uniform float starAmount;
 uniform float caAmount;
 uniform float vignetteAmount;
-uniform float grainAmount;
-uniform float grainSize;    // grain cell size in render pixels
+uniform float grainAmount;  // extra static luma dither (codes); 0 = dither only
 uniform float gradeAmount;
 uniform vec3 whiteBalance;  // camera WB gains (linear), applied when gradeAmount > 0
-uniform float blackLevel;   // sensor black pedestal (display-linear)
+uniform float blackLevel;   // black pedestal (display-linear; 0 = none)
 uniform float dropsOn;
 uniform float dropRefraction;
-uniform float frameIndex;
-uniform float rsOn;
-uniform float rsBand;
 uniform float wetness;
 uniform sampler2D tLampGlare; // 3x1: lamp irradiance at the lens * visibility (searchlight, lantern, mast flood)
 uniform vec4 lampUv;          // xy searchlight, zw lantern (screen uv)
@@ -501,7 +505,8 @@ vec3 lampVeil(vec2 uv, vec2 luv, vec3 E, float aspect) {
   // Fractions of the flux in each lobe (dry lens); a wet, salty front element scatters far more
   // into the broad veil.
   // (Dry fractions ~5% in all: a long zoom behind a salt-crusted front element in driving rain.)
-  float p = 0.012 * psfPoisson(th2, 0.0016) + (0.028 + 0.08 * wetness) * psfPoisson(th2, 0.03)
+  // Comfort: the wet-lens increase is capped at 1.2x (was ~4x): lamps must not veil the frame.
+  float p = 0.012 * psfPoisson(th2, 0.0016) + 0.028 * (1.0 + 0.2 * wetness) * psfPoisson(th2, 0.03)
           + 0.012 * psfPoisson(th2, 0.1);
   return E * p;
 }
@@ -531,6 +536,7 @@ vec3 toSRGB(vec3 c) {
 
 // Lateral chromatic aberration: per-channel magnification about the optical centre.
 vec3 sceneCA(vec2 uv) {
+  if (caAmount <= 0.0) return texture(tScene, uv).rgb;
   vec2 d = uv - 0.5;
   vec2 dr = d * caAmount;
   // The shift is sub-pixel over most of the frame, so red and blue come from bilinear blends of
@@ -541,32 +547,6 @@ vec3 sceneCA(vec2 uv) {
   vec4 a = texture(tScene, uv + dr);
   vec4 b = texture(tScene, uv - dr);
   return vec3(a.r, 0.5 * (a.g + b.g), b.b);
-}
-
-// Sensor grain: ~1.6 px cells (demosaicing + the camera's own noise reduction leave noise that is
-// a little coarser than a pixel), bilinearly blended and renormalised to unit variance; the cell
-// lattice moves every frame. x = luma (approx. gaussian), y/z = decorrelated red / blue chroma.
-vec3 cellNoise(ivec2 c, uint f) {
-  uint h1 = hashU(uint(c.x) * 1973u + hashU(uint(c.y) * 9277u + f * 26699u));
-  uint h2 = hashU(h1 ^ 0x9e3779b9u);
-  float a = float(h1 & 0xffffu) * (1.0 / 65536.0);
-  float b = float(h1 >> 16u) * (1.0 / 65536.0);
-  float r = float(h2 & 0xffffu) * (1.0 / 65536.0);
-  float q = float(h2 >> 16u) * (1.0 / 65536.0);
-  return vec3((a + b - 1.0) * 2.449, (r - 0.5) * 3.464, (q - 0.5) * 3.464);
-}
-vec3 grain(vec2 px) {
-  uint f = uint(frameIndex);
-  vec2 jit = vec2(float(hashU(f * 3u + 1u) & 1023u), float(hashU(f * 7u + 5u) & 1023u)) / 1024.0;
-  vec2 g = px / grainSize + jit * 8.0;
-  vec2 i = floor(g);
-  vec2 t = g - i;
-  t = t * t * (3.0 - 2.0 * t);
-  ivec2 c = ivec2(i);
-  vec4 w = vec4((1.0 - t.x) * (1.0 - t.y), t.x * (1.0 - t.y), (1.0 - t.x) * t.y, t.x * t.y);
-  vec3 n = cellNoise(c, f) * w.x + cellNoise(c + ivec2(1, 0), f) * w.y
-         + cellNoise(c + ivec2(0, 1), f) * w.z + cellNoise(c + ivec2(1, 1), f) * w.w;
-  return n * inversesqrt(max(dot(w, w), 1e-4));
 }
 
 void main() {
@@ -621,7 +601,8 @@ void main() {
     }
     // Mist of tiny droplets: lowers contrast and spreads light locally (energy-conserving blur).
     float mz = clamp(mist, 0.0, 1.0);
-    col = mix(col, texture(tSoft, uv).rgb * 0.8 + texture(tWide, uv).rgb * 0.2, mz * 0.75);
+    // Comfort: at most half the pixel is replaced by the mist blur (was 0.75), so the view stays readable.
+    col = mix(col, texture(tSoft, uv).rgb * 0.8 + texture(tWide, uv).rgb * 0.2, mz * 0.5);
     glowBoost += mz;
   }
 
@@ -631,14 +612,27 @@ void main() {
   // The wet film's extra scatter is kept modest and capped: a lens never mixes more than ~12% of the
   // local glow into a pixel, or a bright (flash-lit) frame gets a milky veil that lifts every black.
   // The wet front element's real cost is the broad lamp veil (lampVeil, flux based) instead.
-  float bs = min(bloomStrength * (1.0 + 0.6 * wetness) * (1.0 + 0.4 * clamp(glowBoost, 0.0, 1.0)), 0.12);
+  // Comfort: every wet-lens multiplier is capped at ~1.2x (they were 1.5-3x and stacked glare
+  // around the lamps whenever the lens got wet).
+  float wetK = 1.0 + 0.2 * wetness;
+  float bs = min(bloomStrength * wetK * (1.0 + 0.2 * clamp(glowBoost, 0.0, 1.0)), 0.12);
   col = mix(col, bloom, bs);
-  col += wide * veil * (1.0 + 1.0 * wetness);
-  col += texture(tStar, uv).rgb * starAmount * (1.0 + 1.5 * wetness);
-  // Global veiling glare: a fraction of all incoming light, spread evenly (3-5x through a wet,
-  // salty front element), and the lens ghosts of very bright sources.
-  col += texture(tAvg, vec2(0.5)).rgb * veilGlobal * (1.0 + 1.0 * wetness);
-  col += texture(tGhost, uv).rgb * ghostAmount * (1.0 + 2.0 * wetness);
+  col += wide * veil * wetK;
+  col += texture(tStar, uv).rgb * starAmount * wetK;
+  // Global veiling glare: a fraction of all incoming light, spread evenly, and the lens ghosts of
+  // very bright sources (both off by default).
+  col += texture(tAvg, vec2(0.5)).rgb * veilGlobal * wetK;
+  col += texture(tGhost, uv).rgb * ghostAmount * wetK;
+  // Storm haze: a broad, low-contrast, energy-conserving glow from the wide bloom levels. It gives
+  // the wet air its softness and lifts the deepest shadows gently (instead of noise), without
+  // crushing anything. The source is capped near display white so a lamp or a lightning bolt
+  // cannot flood the frame through it.
+  if (hazeMix > 0.0) {
+    vec3 hz = texture(tHaze, uv).rgb;
+    float hl = lumOf(hz) * expo;
+    hz *= min(1.0, 0.8 / max(hl, 1e-4));
+    col = mix(col, hz, hazeMix);
+  }
   // Veiling glare of the lamps themselves, from the flux that reaches the lens (not from the capped
   // rendered lamp face): added over everything, so a crest or rail in front of the lamp is washed
   // over instead of cutting a hard line through the glow.
@@ -660,30 +654,14 @@ void main() {
   vec3 hc = soft / max(sl, 1e-4) * vec3(1.0, 0.98, 0.96);
   col += halation * hc * clamp(sl - max(lumOf(col), 1.0), 0.0, 2.0);
 
-  // Rolling shutter: on a large inter-frame brightness jump (lightning), rows read out before the
-  // change keep the previous frame's exposure level. Sensor reads top to bottom.
-  if (rsOn > 0.5) {
-    float jump = texture(tAdaptPrev, vec2(0.5)).b - st.b; // log(prev / cur) of the metered level
-    if (abs(jump) > 0.8) {
-      float topSide = smoothstep(rsBand - 0.04, rsBand + 0.04, uv.y);
-      col *= mix(1.0, exp(clamp(jump, -4.0, 2.5)), topSide);
-    }
-  }
-
-  // Natural vignetting (cos^4-like falloff) in scene-linear.
-  vec2 vd = (uv - 0.5) * vec2(aspect, 1.0);
+  // Mild vignette in frame-normalised units (elliptical): ~0.88 at the edge midpoints and ~0.72 in
+  // the corners at any aspect. Comfort: the old falloff took the sides to 0.49 and the corners to
+  // 0.40 and buried the sea near the frame edges.
+  vec2 vd = (uv - 0.5) * 2.0;
   float r2 = dot(vd, vd);
-  col *= mix(1.0, 1.0 / pow(1.0 + 0.55 * r2, 2.0), vignetteAmount);
+  col *= mix(1.0, 1.0 - 0.12 * pow(r2, 1.25), vignetteAmount);
 
-  // Photon shot noise in the linear signal (sqrt of signal), mostly luma with some chroma.
-  vec3 gn = grainAmount > 0.0 ? grain(gl_FragCoord.xy) : vec3(0.0);
-  if (grainAmount > 0.0) {
-    float sig = lumOf(max(col, vec3(0.0)));
-    float sShot = grainAmount * sqrt(0.0012 * sig);
-    col = max(col + vec3(gn.x + gn.y * 0.45, gn.x, gn.x + gn.z * 0.6) * sShot, vec3(0.0));
-  }
-
-  // Camera white balance (fixed ~4300 K: tungsten lamps go amber, sky light and sea go blue), then
+  // Camera white balance (near neutral by default), then
   // the sensor's full-well clip, per channel and before the tone curve: a halogen face clips red and
   // green first (yellow) and goes white at the core; anything exposed past SAT is a flat plateau at
   // exactly display white (a true 255, not an endless roll-off toward off-white). The curve is
@@ -693,27 +671,19 @@ void main() {
   col = min(col, vec3(SAT));
   col = min(acesFitted(col) * (1.0 / acesFitted(vec3(SAT)).g), vec3(1.0));
 
-  // Sensor black pedestal and read noise after the tone curve: a real camera never outputs digital
-  // zero; the shadows sit on a noisy floor with blotchy chroma (gamma lifts it in sRGB). The read
-  // noise is on a coarser lattice than the shot noise (~2.5 px cells: the camera's chroma noise
-  // reduction), chroma-heavy, and strong enough that pure-pedestal blacks carry about as much grain
-  // (~3-4 codes) as the murk above them (5-6) instead of sitting dead flat.
-  // A channel at full well is a flat plateau: the read noise sits before the ADC clip in a real
-  // camera, so a clipped channel carries none (and no dither).
+  // A clipped channel is a flat plateau (no dither on it).
   vec3 unclipped = step(col, vec3(0.9995));
-  if (grainAmount > 0.0) {
-    float sRead = grainAmount * 0.0014;
-    vec3 gr = grain(gl_FragCoord.xy * (1.0 / 1.6) + 37.0);
-    col += blackLevel + vec3(gr.x * 0.6 + gr.y * 1.1, gr.x * 0.6 - (gr.y + gr.z) * 0.35, gr.x * 0.6 + gr.z * 1.2) * sRead * unclipped;
-  } else {
-    col += blackLevel;
-  }
+  col += blackLevel;
 
   col = toSRGB(clamp(col, 0.0, 1.0));
-  // Triangular dither, +-1 LSB, kills banding in the dark gradients.
-  float dz = ign(gl_FragCoord.xy + frameIndex * 7.13) + ign(gl_FragCoord.yx * 1.37 + frameIndex * 3.1) - 1.0;
-  col += dz / 255.0 * unclipped;
-  outColor = vec4(col, 1.0);
+  // Triangular luma dither, +-1 code (plus the optional grainAmount codes), in display space. It is
+  // a fixed screen pattern (no time term) and identical in R, G and B: it only breaks up banding in
+  // the dark gradients, it never shimmers or adds colour noise.
+  float dz = ign(gl_FragCoord.xy) + ign(gl_FragCoord.yx * 1.37 + 17.0) - 1.0;
+  col += dz * (1.0 + max(grainAmount, 0.0)) / 255.0 * unclipped;
+  col = clamp(col, 0.0, 1.0);
+  float outA = lumaAlpha > 0.5 ? dot(col, vec3(0.299, 0.587, 0.114)) : 1.0;
+  outColor = vec4(col, outA);
 }
 `;
 
@@ -868,7 +838,8 @@ void main() {
   vec3 col = c0.rgb;
   float tot = 1.0;
   float fg = 0.0;
-  float rot = ign(gl_FragCoord.xy + frameIndex * 5.588238) * 6.2831853;
+  // Comfort: fixed per-pixel rotation (no frameIndex term), so the defocus does not shimmer.
+  float rot = ign(gl_FragCoord.xy) * 6.2831853;
   for (int i = 0; i < TAPS; i++) {
     float fi = float(i) + 0.5;
     float rr = R * sqrt(fi / float(TAPS));
@@ -1069,5 +1040,47 @@ void main() {
     }
   }
   outColor = vec4(s / float(max(sz.x * sz.y, 1)), 1.0);
+}
+`;
+
+// ---------------------------------------------------------------------------------------------
+// Edge anti-aliasing after tone mapping (display-referred sRGB in, luma in A from the composite).
+// A cheap luma-contrast edge filter: find pixels whose 4-neighbourhood spans a visible luma step,
+// estimate the edge tangent from the diagonal luma differences and average a few taps along it
+// (two near, two far); the far average is used only if it stays inside the local luma range, so
+// thin bright features (rigging, foam lines) are smoothed but not smeared. Cheaper than MSAA here
+// and it also softens single-pixel specular crawl on the water.
+export const FXAA_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D tSrc;
+uniform vec2 texel;
+in vec2 vUv;
+layout(location = 0) out vec4 outColor;
+float lumA(vec2 uv) { return texture(tSrc, uv).a; }
+void main() {
+  vec4 cM = texture(tSrc, vUv);
+  float lM = cM.a;
+  float lN = lumA(vUv + vec2(0.0, texel.y));
+  float lS = lumA(vUv - vec2(0.0, texel.y));
+  float lE = lumA(vUv + vec2(texel.x, 0.0));
+  float lW = lumA(vUv - vec2(texel.x, 0.0));
+  float lMin = min(lM, min(min(lN, lS), min(lE, lW)));
+  float lMax = max(lM, max(max(lN, lS), max(lE, lW)));
+  // Skip flat areas (and the faint dither): only visible steps get filtered.
+  if (lMax - lMin < max(0.04, lMax * 0.15)) { outColor = vec4(cM.rgb, 1.0); return; }
+  float lNE = lumA(vUv + texel);
+  float lNW = lumA(vUv + vec2(-texel.x, texel.y));
+  float lSE = lumA(vUv + vec2(texel.x, -texel.y));
+  float lSW = lumA(vUv - texel);
+  // Gradient across the edge, rotated 90 degrees = direction along it.
+  vec2 dir = vec2((lSW + lSE) - (lNW + lNE), (lNW + lSW) - (lNE + lSE));
+  float bias = max((lNW + lNE + lSW + lSE) * 0.03, 1.0 / 128.0);
+  float scale = 1.0 / (min(abs(dir.x), abs(dir.y)) + bias);
+  dir = clamp(dir * scale, vec2(-6.0), vec2(6.0)) * texel;
+  vec3 cNear = 0.5 * (texture(tSrc, vUv - dir * (1.0 / 6.0)).rgb + texture(tSrc, vUv + dir * (1.0 / 6.0)).rgb);
+  vec3 cFar = 0.5 * cNear + 0.25 * (texture(tSrc, vUv - dir * 0.5).rgb + texture(tSrc, vUv + dir * 0.5).rgb);
+  float lF = dot(cFar, vec3(0.299, 0.587, 0.114));
+  vec3 col = (lF < lMin || lF > lMax) ? cNear : cFar;
+  outColor = vec4(col, 1.0);
 }
 `;

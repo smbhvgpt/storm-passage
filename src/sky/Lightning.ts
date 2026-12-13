@@ -23,6 +23,18 @@ export interface StrikeEvent {
 }
 
 const CLOUD_BASE = 900;
+/** Share of flashes that are cloud-to-ground (the rest are in-cloud sheet flashes). */
+const CG_SHARE = 0.45;
+/** Cap of lighting.flashSky (broad cloud-deck lift; ~+1.5 EV over the ambient deck at most). */
+const FLASH_SKY_MAX = 0.75;
+
+function prefersReducedMotion(): boolean {
+  try {
+    return typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
 const MAX_FLASHES = 4;
 const MAX_STROKES = 10;
 const BOLT_SLOTS = 3;
@@ -56,13 +68,17 @@ class Rng {
   }
 }
 
-/** Mean over [a, b] of H(x)·exp(-x/tau) — exact shutter integration of a decaying stroke. */
-function expAvg(a: number, b: number, tau: number): number {
-  if (b <= 0) return 0;
-  const w = b - a;
-  if (w < 1e-5) return Math.exp(-b / tau);
-  const a0 = Math.max(a, 0);
-  return (tau * (Math.exp(-a0 / tau) - Math.exp(-b / tau))) / w;
+/**
+ * One smooth flash pulse at time x since its onset: a smoothstep rise over `rise` seconds to 1, then
+ * an exponential decay with time constant `tau`. C1-continuous, so no frame-to-frame jumps.
+ */
+function smoothPulse(x: number, rise: number, tau: number): number {
+  if (x <= 0) return 0;
+  if (x < rise) {
+    const u = x / rise;
+    return u * u * (3 - 2 * u);
+  }
+  return Math.exp(-(x - rise) / tau);
 }
 
 /** Linear radiance of the stepped-leader channel core (a dim thread at the night exposure). */
@@ -630,9 +646,6 @@ class Flash {
   readonly sRise = new Float32Array(MAX_STROKES);
   leaderDur = 0;
   leaderAmp = 0;
-  ccT = 0;
-  ccDur = 0;
-  ccAmp = 0;
   emitT = 0;
   emitted = false;
   bolt: Bolt | null = null;
@@ -641,87 +654,49 @@ class Flash {
   main = 0;
   branch = 0;
   sky = 0;
-  /** Part of `light` from the sub-millisecond return-stroke spikes (freezes falling rain). */
-  spike = 0;
-  /** Exposure fraction (0..1) at which the strongest spike in this frame fired. */
-  spikePhase = 0.5;
   /** Stepped-leader channel level and tip height (m) this frame. */
   leaderLevel = 0;
   leaderTip = 1e5;
 
-  /** Evaluates the shutter-averaged envelope over [t0, t1] (s since flash start). */
-  evaluate(t0: number, t1: number): void {
+  /**
+   * Evaluates the envelope at t1 (s since flash start). Comfort: every flash is at most one main
+   * smooth pulse plus one weaker echo >= 350 ms later (<= ~3 Hz modulation), each rising over
+   * 30-80 ms and decaying with tau 0.2-0.4 s. No sub-ms spikes, no multi-stroke 10-33 Hz train and
+   * no per-frame random flicker: those read as a strobe and cause eye strain and headaches.
+   */
+  evaluate(_t0: number, t1: number): void {
     let main = 0;
     let first = 0;
-    let leader = 0;
-    let spike = 0;
-    let bestSpike = 0;
+    for (let k = 0; k < this.nStrokes; k++) {
+      const v = this.sA[k] * smoothPulse(t1 - this.sT[k], this.sRise[k], this.sTau[k]);
+      main += v;
+      if (k === 0) first = v;
+    }
+    this.leaderLevel = 0;
+    this.leaderTip = 1e5;
     if (this.cg) {
-      for (let k = 0; k < this.nStrokes; k++) {
-        const a = t0 - this.sT[k];
-        const b = t1 - this.sT[k];
-        if (b <= 0) continue;
-        // Return stroke: sub-ms rise, a very bright brief peak plus the slower channel glow decay.
-        const sp = this.sA[k] * 1.6 * expAvg(a, b, 0.0035);
-        const v = this.sA[k] * 0.85 * expAvg(a, b, this.sTau[k]) + sp;
-        main += v;
-        spike += sp;
-        if (sp > bestSpike) {
-          bestSpike = sp;
-          this.spikePhase = t1 - t0 > 1e-5 ? Math.min(Math.max(-a / (t1 - t0), 0), 1) : 0.5;
-        }
-        if (k === 0) first = v;
-      }
-      // Preliminary breakdown in the cloud, then the stepped leader: a dim flicker of the cloud
-      // base that grows, and over the last ~40% a faint channel stepping down toward the sea.
-      this.leaderLevel = 0;
-      this.leaderTip = 1e5;
+      // Stepped leader: a faint, steady pre-glow of the cloud base and a dim thread creeping down
+      // ahead of the main pulse (smooth, no flicker).
+      let leader = 0;
       if (t1 > 0 && t1 < this.leaderDur) {
-        const f = hash1(Math.floor(t1 * 260) + this.leaderAmp * 1000);
         const u = t1 / this.leaderDur;
-        leader = this.leaderAmp * (0.25 + 0.75 * f * f) * (0.4 + 0.6 * u);
+        leader = this.leaderAmp * u * u * (3 - 2 * u);
         const desc = Math.max(0, (u - 0.6) / 0.4);
         if (desc > 0 && this.corePeak > 0) {
-          // A stepped leader carries ~100 A against the return stroke's ~30 kA: on night video it is
-          // at most a faint, broken thread under the cloud base, far below clipping. Its level is set
-          // as an absolute radiance (not a fraction of the stroke peak, which is huge).
-          this.leaderLevel = (LEADER_RADIANCE * (this.leaderAmp / 0.04) * (0.35 + 0.65 * f)) / this.corePeak;
+          this.leaderLevel = (LEADER_RADIANCE * (this.leaderAmp / 0.04) * 0.6) / this.corePeak;
           this.leaderTip = (CLOUD_BASE + 200) * (1 - Math.pow(desc, 0.85));
         }
       }
-      // Continuing current with M-component bumps.
-      if (this.ccDur > 0) {
-        const x = t1 - this.ccT;
-        if (x > 0) {
-          const on = Math.min(x / 0.006, 1) * (x < this.ccDur ? 1 : Math.exp(-(x - this.ccDur) / 0.035));
-          const m = 0.75 + 0.25 * Math.sin(x * 95 + this.ccAmp * 50) + 0.35 * Math.max(0, Math.sin(x * 31 + 1.7)) ** 6;
-          main += this.ccAmp * on * m;
-        }
-      }
-      this.spike = spike;
       this.main = main;
-      // Branches are the stepped leader's side channels: the first return stroke lights them
-      // briefly; later strokes (dart leaders) follow the main channel only.
+      // Branches light with the main pulse only; the echo follows the main channel.
       this.branch = 0.8 * first + 0.08 * Math.max(main - first, 0);
-      // The leader only flickers the cloud base (flashSky); it hardly lights the sea or the boat.
       this.light = main + 0.1 * leader;
       this.sky = main + 0.6 * leader;
     } else {
-      let l = 0;
-      for (let k = 0; k < this.nStrokes; k++) {
-        const x = t1 - this.sT[k];
-        if (x <= 0) continue;
-        l += this.sA[k] * (1 - Math.exp(-x / this.sRise[k])) * Math.exp(-x / this.sTau[k]);
-      }
-      this.leaderLevel = 0;
-      this.leaderTip = 1e5;
-      // Faint flicker riding on in-cloud pulses.
-      l *= 0.85 + 0.3 * hash1(Math.floor(t1 * 90) + this.ccAmp * 777);
       this.main = 0;
       this.branch = 0;
-      this.spike = 0;
-      this.light = l;
-      this.sky = l;
+      this.light = main;
+      this.sky = main;
     }
   }
 }
@@ -742,18 +717,22 @@ export class Lightning {
   flashLevel = 0;
   /** Automatic storm schedule on/off. trigger() works either way. */
   auto = true;
-  /** Flash rate multiplier (1 = intervals of 3-14 s). */
+  /** Flash rate multiplier (1 = intervals of 9-20 s). */
   activity = 1;
   /** Mean bearing of the storm (world radians from +X toward +Z). Default: upwind. */
   stormBearing = WIND_ANGLE + Math.PI;
+  /**
+   * Visual flash intensity scale (1 = full, 0.25 = soft). Defaults to soft flashes for players whose
+   * system asks for reduced motion (photosensitivity / vestibular comfort). Thunder is unaffected.
+   */
+  flashScale = prefersReducedMotion() ? 0.25 : 1;
 
   private readonly rng = new Rng(SEED * 7919 + 17);
   private readonly flashes: Flash[] = [];
   private readonly bolts: Bolt[] = [];
   private readonly eventPool: StrikeEvent[] = [];
   private readonly cells: Cell[] = [];
-  private lastCell = 0;
-  private nextIn = 2.5;
+  private nextIn = 6;
   private clock = 0;
   private readonly camPos = new THREE.Vector3();
   private readonly tmp = new THREE.Vector3();
@@ -802,7 +781,7 @@ export class Lightning {
     const r = this.rng;
     const bearing = opts?.bearing ?? this.stormBearing + r.gauss() * 0.6;
     const distance = THREE.MathUtils.clamp(opts?.distance ?? r.range(800, 9000), 300, 12000);
-    const cg = opts?.cloudToGround ?? r.next() < 0.35;
+    const cg = opts?.cloudToGround ?? r.next() < CG_SHARE;
     this.spawn(distance, bearing, cg);
   }
 
@@ -829,35 +808,33 @@ export class Lightning {
 
     if (cg) {
       f.strength = THREE.MathUtils.clamp(Math.exp(r.gauss() * 0.3), 0.55, 1.6);
-      // Strokes: 2-5 typical (occasionally a single stroke), 30-100 ms apart.
-      const n = r.next() < 0.1 ? 1 : 2 + Math.floor(r.next() * 4);
+      // Comfort: one main pulse (rise 30-60 ms, tau 0.2-0.35 s) and, half the time, one weaker echo
+      // 350-600 ms later. Real multi-stroke trains (2-5 strokes 30-100 ms apart, a 10-33 Hz strobe)
+      // and the flickering continuing current are deliberately not reproduced.
+      const n = r.next() < 0.5 ? 1 : 2;
       f.nStrokes = n;
-      f.leaderDur = r.range(0.06, 0.24);
-      f.leaderAmp = r.range(0.02, 0.06);
-      let t = f.leaderDur;
-      for (let k = 0; k < n; k++) {
-        f.sT[k] = t;
-        f.sA[k] = k === 0 ? 1 : THREE.MathUtils.clamp(r.range(0.3, 0.95) + (r.next() < 0.12 ? 0.4 : 0), 0.2, 1.3);
-        f.sTau[k] = r.range(0.04, 0.11);
-        t += r.range(0.03, 0.1);
+      f.leaderDur = r.range(0.06, 0.2);
+      f.leaderAmp = r.range(0.02, 0.05);
+      f.sT[0] = f.leaderDur;
+      f.sA[0] = 1;
+      f.sRise[0] = r.range(0.03, 0.06);
+      f.sTau[0] = r.range(0.2, 0.35);
+      if (n > 1) {
+        f.sT[1] = f.sT[0] + r.range(0.35, 0.6);
+        f.sA[1] = r.range(0.3, 0.55);
+        f.sRise[1] = r.range(0.04, 0.07);
+        f.sTau[1] = r.range(0.2, 0.3);
       }
-      if (r.next() < 0.45) {
-        const k = Math.floor(r.next() * n);
-        f.ccT = f.sT[k] + 0.004;
-        f.ccDur = r.range(0.08, 0.3);
-        f.ccAmp = r.range(0.1, 0.28);
-      } else {
-        f.ccDur = 0;
-      }
-      f.end = Math.max(f.sT[n - 1], f.ccDur > 0 ? f.ccT + f.ccDur : 0) + 0.7;
+      f.end = f.sT[n - 1] + f.sRise[n - 1] + 6 * f.sTau[n - 1];
       f.emitT = f.sT[0];
-      f.peak = 25 * Math.pow(near, 0.85) * f.strength; // ~+1.2 EV over the old 11; Post's metered dip follows
-      // Broad cloud-deck illumination falls off quickly: a distant strike lights its own horizon
-      // (via flashColor/flashPos in the sky shader) far more than the deck overhead.
-      f.skyGain = Math.min(3.4, 3.6 * Math.pow(near, 0.9) * Math.sqrt(f.strength));
-      // Channel radiance: far above anything else in the frame, so the core clips flat white and its
-      // real flux drives the bloom, halation and wet-film streak (scene lighting is flashColor/flashSky).
-      // (~9x the old 450: 18000 drowned a 2 km channel in a 250 px bloom blob with the current Post.)
+      // Lit sea/boat irradiance: capped at ~3x the (raised, ~5 pm) ambient instead of 25, so a strike
+      // models the waves without whiting out the frame.
+      f.peak = Math.min(4, 12 * Math.pow(near, 0.85) * f.strength);
+      // Broad cloud-deck lift capped at about +1 to 1.5 EV over ambient (was up to 3.4, +4-5 EV): the
+      // brightness goes into the localised glow toward the bolt instead (Sky.ts).
+      f.skyGain = Math.min(0.7, 1.8 * Math.pow(near, 0.9) * Math.sqrt(f.strength));
+      // Channel radiance: far above anything else in the frame, so the thin core reads white; it is
+      // small on screen, so its brightness is not a full-field stimulus.
       f.corePeak = 4000 * f.strength;
       f.intensity = THREE.MathUtils.clamp(f.strength / 1.6, 0, 1);
       // Channel top inside the cloud, slanted relative to the ground point.
@@ -885,22 +862,26 @@ export class Lightning {
       bolt.build(r, tx, CLOUD_BASE + r.range(80, 180), tz, gx, gz, f.strength);
     } else {
       f.strength = THREE.MathUtils.clamp(Math.exp(r.gauss() * 0.35), 0.5, 1.5);
-      const n = 3 + Math.floor(r.next() * 7);
-      const span = r.range(0.2, 1.0);
-      f.nStrokes = Math.min(n, MAX_STROKES);
-      for (let k = 0; k < f.nStrokes; k++) {
-        f.sT[k] = k === 0 ? 0 : r.next() * span;
-        f.sA[k] = r.range(0.25, 0.8);
-        f.sRise[k] = r.range(0.006, 0.03);
-        f.sTau[k] = r.range(0.05, 0.2);
+      // Comfort: one or two smooth bumps >= 350 ms apart (rise 40-80 ms, tau 0.25-0.4 s) instead of
+      // 3-9 sub-pulses scattered over 0.2-1 s with per-frame flicker (a 5-40 Hz strobe).
+      const n = r.next() < 0.45 ? 1 : 2;
+      f.nStrokes = n;
+      f.sT[0] = 0;
+      f.sA[0] = 1;
+      f.sRise[0] = r.range(0.04, 0.08);
+      f.sTau[0] = r.range(0.25, 0.4);
+      if (n > 1) {
+        f.sT[1] = r.range(0.35, 0.7);
+        f.sA[1] = r.range(0.35, 0.65);
+        f.sRise[1] = r.range(0.04, 0.08);
+        f.sTau[1] = r.range(0.25, 0.35);
       }
       f.leaderDur = 0;
-      f.ccDur = 0;
-      f.ccAmp = r.next();
-      f.end = span + 1.0;
+      f.end = f.sT[n - 1] + f.sRise[n - 1] + 6 * f.sTau[n - 1];
       f.emitT = 0.02;
-      f.peak = 11 * 0.28 * Math.pow(near, 0.85) * f.strength;
-      f.skyGain = Math.min(1.5, 1.3 * Math.pow(near, 0.8) * f.strength);
+      f.peak = Math.min(2, 3.08 * Math.pow(near, 0.85) * f.strength);
+      // In-cloud flashes lift the broad deck by at most about +0.5 to 1 EV.
+      f.skyGain = Math.min(0.5, 0.9 * Math.pow(near, 0.8) * f.strength);
       f.corePeak = 0;
       f.intensity = THREE.MathUtils.clamp((f.strength / 1.5) * 0.6, 0, 1);
       const ox = r.gauss() * 500, oz = r.gauss() * 500;
@@ -924,22 +905,18 @@ export class Lightning {
     if (!this.auto) return;
     this.nextIn -= dt * this.activity;
     if (this.nextIn > 0) return;
-    // Clustering: bursts from the same cell, otherwise pick a cell by weight.
-    const burst = r.next() < 0.4;
-    let ci = this.lastCell;
-    if (!burst) {
-      let x = r.next() * (this.cells[0].weight + this.cells[1].weight + this.cells[2].weight);
-      for (ci = 0; ci < 2; ci++) {
-        x -= this.cells[ci].weight;
-        if (x <= 0) break;
-      }
+    // Comfort: no clustered bursts; one flash every 9-20 s (mean ~14 s), cell picked by weight.
+    let x = r.next() * (this.cells[0].weight + this.cells[1].weight + this.cells[2].weight);
+    let ci = 0;
+    for (; ci < 2; ci++) {
+      x -= this.cells[ci].weight;
+      if (x <= 0) break;
     }
-    this.lastCell = ci;
     const c = this.cells[ci];
     const dist = THREE.MathUtils.clamp(c.distance + r.gauss() * 900, 800, 9000);
     const bearing = c.bearing + (r.gauss() * 700) / dist;
-    this.spawn(dist, bearing, r.next() < 0.35);
-    this.nextIn = burst ? r.range(3, 5.5) : r.range(5, 14);
+    this.spawn(dist, bearing, r.next() < CG_SHARE);
+    this.nextIn = r.range(9, 20);
   }
 
   update(dt: number, cameraPos: THREE.Vector3): void {
@@ -952,10 +929,8 @@ export class Lightning {
     const dir = this.dirAcc.set(0, 0, 0);
     let sky = 0;
     let bestW = 0;
-    let spikeW = 0;
-    let lightW = 0;
-    let bestSpike = 0;
     let ev = 0;
+    const fs = this.flashScale;
     for (let fi = 0; fi < this.flashes.length; fi++) {
       const f = this.flashes[fi];
       if (!f.live) continue;
@@ -971,17 +946,11 @@ export class Lightning {
         e.cloudToGround = f.cg;
         this.strikes.push(e);
       }
-      const w = f.peak * f.light;
-      lightW += w;
-      spikeW += f.peak * f.spike;
-      if (f.peak * f.spike > bestSpike) {
-        bestSpike = f.peak * f.spike;
-        flashState.strokePhase = f.spikePhase;
-      }
+      const w = f.peak * f.light * fs;
       col.r += f.color.r * w;
       col.g += f.color.g * w;
       col.b += f.color.b * w;
-      const s = f.skyGain * f.sky;
+      const s = f.skyGain * f.sky * fs;
       sky += s;
       this.tmp.copy(f.src).sub(cameraPos).normalize();
       dir.addScaledVector(this.tmp, w + s * 4);
@@ -992,7 +961,7 @@ export class Lightning {
       if (f.bolt) {
         f.bolt.age += dt;
         f.bolt.setLeader(f.leaderLevel, f.leaderTip);
-        f.bolt.setLevels(f.main, f.branch, f.corePeak);
+        f.bolt.setLevels(f.main * fs, f.branch * fs, f.corePeak);
       }
       if (f.t > f.end) {
         f.live = false;
@@ -1000,8 +969,11 @@ export class Lightning {
       }
     }
     lighting.flashColor.value.copy(col);
-    lighting.flashSky.value = Math.min(sky, 3.4);
-    flashState.strokeFrac = lightW > 1e-6 ? Math.min(spikeW / lightW, 1) : 0;
+    // Broad cloud-deck lift capped at about +1.5 EV over the ambient deck (was 3.4).
+    lighting.flashSky.value = Math.min(sky, FLASH_SKY_MAX);
+    // No sub-millisecond return-stroke spikes any more, so rain never freezes into strobing dots.
+    flashState.strokeFrac = 0;
+    flashState.strokePhase = 0.5;
     if (dir.lengthSq() > 1e-8) lighting.flashDir.value.copy(dir.normalize());
 
     // flashColor is irradiance at normal incidence (lighting.ts convention); three.js
@@ -1013,6 +985,8 @@ export class Lightning {
     this.light.target.updateMatrixWorld();
 
     const lum = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
-    this.flashLevel = Math.max(lum / 68, (lighting.flashSky.value / 3.4) * 0.5); // same 0..~1 scale as before
+    // Same absolute scale as before (so it reflects the real, now much gentler, light): a capped
+    // strike now peaks around 0.05-0.1 instead of up to ~1.
+    this.flashLevel = Math.max(lum / 68, (lighting.flashSky.value / 3.4) * 0.5);
   }
 }

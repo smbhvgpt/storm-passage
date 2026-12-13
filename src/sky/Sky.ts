@@ -153,6 +153,21 @@ vec3 stormSky(vec3 d) {
   q2 += vec2(fbm5L(q2 * 0.5 + 3.0, fq2 * 0.5), fbm5L(q2 * 0.5 + 7.0, fq2 * 0.5)) * 1.2;
   float scud = smoothstep(0.45, 0.85, fbm5L(q2, fq2)) * smoothstep(0.03, 0.10, yc);
   cloud = mix(cloud, base * 0.38, scud * 0.75);
+  // Low sun behind the overcast (~12 deg up, lighting.sunDir): a broad, soft, slightly warm brighter
+  // band under the deck toward it (about +25-40%, ~35 deg wide), strongest where the cloud is thin,
+  // so the sky has a lighter break instead of a flat grey. No disc, no hard rays.
+  float sAz = sunAzim(d);
+  float sy = max(sunDir.y, 0.05);
+  float sE = max(yc - sy, 0.0) / 0.22;
+  float sEl = yc < sy ? 0.7 + 0.3 * smoothstep(0.0, sy, yc) : exp(-sE * sE);
+  cloud += sunColor * sAz * sEl * mix(1.25, 0.5, dens) * (1.0 - 0.6 * scud);
+  // The cloud masses gently lit from the sun's side: where the deck thins toward the sun, the
+  // sun-facing flank catches a little more light (and the far flank a little less).
+  vec2 sh = normalize(sunDir.xz + 1e-5) * 0.08;
+  float bigS = fbm5L(q + sh, fq);
+  float sideLit = clamp((big - bigS) * 6.0, -1.0, 1.0);
+  cloud += sunColor * sideLit * 0.25 * (0.35 + 0.65 * sAz) * smoothstep(0.05, 0.2, yc);
+  cloud = max(cloud, vec3(0.0)); // the far-flank darkening must never push a thick, dark mass below 0
   // Lightning lighting the cloud deck from inside: strongest near the strike, and the whole deck
   // brighter toward it than away from it.
   vec2 fp = flashPos.xz;
@@ -160,8 +175,11 @@ vec3 stormSky(vec3 d) {
   float scatter = exp(-dist / 1800.0) * (0.35 + 1.4 * densL * densL);
   // The deck far from the strike gets much less (the flash is a point source in the cloud, not an
   // overcast sky): the frame keeps a gradient toward the strike instead of an even grey wash.
-  float wide = (0.45 + 0.9 * densL) * mix(0.6, 1.0, det) * (0.35 + 0.65 * fw) * mix(0.35, 1.0, exp(-dist / 3000.0));
-  vec3 lit = flashColor * scatter * 0.9 + vec3(0.55, 0.6, 0.78) * flashSky * wide * 1.4;
+  // Comfort: the broad lift is narrower in azimuth and weaker (with flashSky now capped at 0.75, at
+  // most ~+1.5 EV toward the strike and well under +1 EV elsewhere); the brightness sits in the
+  // localised glow around the strike (the flashColor scatter term) rather than the whole sky.
+  float wide = (0.45 + 0.9 * densL) * mix(0.6, 1.0, det) * (0.25 + 0.75 * pow(fw, 6.0)) * mix(0.35, 1.0, exp(-dist / 3000.0));
+  vec3 lit = flashColor * scatter * 1.2 + vec3(0.55, 0.6, 0.78) * flashSky * wide * 1.0;
   // Scud is backlit by lightning in the deck above: dark silhouettes with bright rims.
   lit *= mix(1.0, 0.35, scud);
   // The lit underside is seen right down to the murk (a level long lens only sees the lowest ~8 deg).
@@ -174,7 +192,9 @@ vec3 stormSky(vec3 d) {
   float haze = exp(-yc * 18.0);
   vec3 hz = fogColor + flashInscatter(d) + flashMurk(d);
   // Dark and dense rain veils cut across the flash-lit horizon (faded out at the horizon itself).
-  vec3 hzV = fogColor + (flashInscatter(d) + flashMurk(d)) * flashVeilHaze(d, cameraPosition);
+  // The sun's haze is kept out of the veil factor: the veil pattern follows the current strike and
+  // would make the sun's break jump at every flash.
+  vec3 hzV = fogColor + sunInscatter(d) + (flashInscatterOnly(d) + flashMurk(d)) * flashVeilHaze(d, cameraPosition);
   vec3 col = mix(cloud, hzV, haze);
   // Rain curtains under the deck around the strike, lit from inside: the brightest thing in the
   // low sky, brighter than the sea they light (Post adds the same term to the fogged sea).

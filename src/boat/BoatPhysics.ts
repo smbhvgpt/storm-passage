@@ -32,7 +32,9 @@ const CA_ROLL = 0.25;
 const CA_PITCH = 0.8;
 const CA_YAW = 0.6;
 
-const ROLL_DAMP_LIN = 0.22; // ~ zeta 0.07 at the natural roll frequency
+// Comfort: was 0.22 (zeta ~0.07, kept rocking for many cycles); ~0.7 (zeta ~0.2) settles the roll
+// in a couple of swings so the deck (and the view of it) reads steady.
+const ROLL_DAMP_LIN = 0.7;
 const ROLL_DAMP_QUAD = 1.0; // bilge-keel / eddy damping, grows with roll rate
 const HEAVE_ZETA = 0.22; // vertical damping ratio of the probe columns
 const ENTRY_DAMP = 2.2;
@@ -54,10 +56,14 @@ const RUDDER_DRAG = 0.15; // rudder + hull drag in a turn, fraction of the side 
 // own it answers the wheel far too sluggishly. The helm model adds that moment as a bounded yaw
 // couple that drives the yaw rate toward what the rudder asks for, scaled by the flow over the
 // rudder (speed through the water plus prop wash) and its immersion. Waves can still overpower it.
-const YAW_RATE_MAX = 0.45; // rad/s (~26 deg/s) at full rudder, cruise speed
+const YAW_RATE_MAX = 0.5; // rad/s (~29 deg/s) at full rudder, cruise speed (was 0.45)
 const YAW_RATE_K = 2.6; // 1/s: yaw-rate response (time constant ~0.4 s)
-const YAW_ACC_MAX = 1.0; // rad/s^2: cap on the helm couple (per unit of yaw inertia)
-const YAW_STAB = 0.7; // 1/s: course-keeping of the skeg with the wheel amidships, at speed
+// Arcade-friendly handling: was 1.0, which waves could overpower, so the bow wandered with every
+// sea and the helm felt sluggish.
+const YAW_ACC_MAX = 2.0; // rad/s^2: cap on the helm couple (per unit of yaw inertia)
+// Was 0.7: with the wheel amidships the hull now holds its course against wave yaw (less wander,
+// so the follow camera has less to swing with).
+const YAW_STAB = 1.5; // 1/s: course-keeping of the skeg with the wheel amidships, at speed
 const SPEED_FULL = 4.5; // m/s for full rudder authority
 
 // Hull resistance (whole hull, distributed over the drag stations)
@@ -468,7 +474,8 @@ export class BoatPhysics {
       this.apply(rr, this.f);
 
       // Helm couple (see YAW_RATE_MAX). Astern the rudder works backwards and weakly.
-      const wet = 0.3 + 0.7 * this.propImmersion;
+      // Floor raised 0.3 -> 0.6: steering no longer collapses whenever the stern lifts in a sea.
+      const wet = 0.6 + 0.4 * this.propImmersion;
       const auth = Math.min(1, Math.max(0, Math.abs(ur) / SPEED_FULL) + 0.4 * Math.max(0, thr)) * wet;
       const dir = ur < -0.3 ? -0.5 : 1;
       const yawRate = this.angularVelocity.dot(this.ey);
@@ -540,7 +547,7 @@ export class BoatPhysics {
       const Iz = this.inertia.z * (1 + CA_ROLL * wetF);
       // small linear radiation damping (roll lightly damped, as real hulls are)
       tb.x -= 0.3 * Ix * wb.x * wetF;
-      tb.y -= 0.05 * Iy * wb.y * wetF;
+      tb.y -= 0.3 * Iy * wb.y * wetF; // was 0.05: damps wave-driven yaw wander (steadier heading)
       tb.z -= (ROLL_DAMP_LIN + ROLL_DAMP_QUAD * Math.abs(wb.z)) * Iz * wb.z * wetF;
       // gyroscopic term: w x (I w)
       const lx = Ix * wb.x;

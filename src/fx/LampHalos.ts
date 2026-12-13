@@ -94,16 +94,16 @@ void main() {
   float psi0 = vFront > 0.5 ? psiA : max(psiA, 0.5 * PI);
   float psi1 = vFront > 0.5 ? min(psiB, 0.5 * PI) : psiB;
   if (psi1 <= psi0) discard;
-  // Interleaved gradient noise rotated every frame (golden ratio), so the sample pattern reads as
-  // sensor-like temporal noise instead of a fixed halftone.
-  float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + 0.618034 * floor(time * 60.0));
+  // Interleaved gradient noise as a fixed spatial pattern. Comfort: it used to re-roll every frame
+  // (60 Hz) so the bright halos boiled; with a fixed per-pixel pattern 8 samples per half read as a smooth, static glow.
+  float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   float sigT = max(uSigma, fogDensity);
   // Gusty medium: rain bands and spray torn along the wind (metre-scale lumps, streaked downwind),
   // so the lit volume has the ragged structure of real lit rain instead of a smooth ball.
   vec3 wd3 = vec3(windDir.x, 0.0, windDir.y);
   vec3 cr3 = vec3(-windDir.y, 0.0, windDir.x);
   vec3 acc = vec3(0.0);
-  const int N = 8; // per half (front and back quads)
+  const int N = 5; // per half (front and back quads): the glow fills the screen when the camera is close, so keep it cheap
   for (int i = 0; i < N; i++) {
     // Samples crowd toward psi0, where the forward lobe of the drops peaks.
     float u0 = float(i) / float(N);

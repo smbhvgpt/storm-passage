@@ -38,7 +38,7 @@ export interface QualityPreset {
   /** Rain drop count multiplier. */
   rain: number;
   // Lighting
-  /** Sky cubemap face size and refresh interval (frames; always refreshed during a flash). */
+  /** Sky cubemap face size and refresh interval (frames; every 3rd frame during a flash). */
   envSize: number;
   envEvery: number;
   /** Boat lamp shadow map size and refresh interval (frames; the light rides with its casters). */
@@ -46,7 +46,13 @@ export interface QualityPreset {
   shadowEvery: number;
 }
 
-/** Index = QualityLevel. Ultra is exactly the original full look. */
+/**
+ * Index = QualityLevel. Comfort first on every level: no ghosts or starburst anywhere; motion blur
+ * and depth of field only on Ultra (Post.ts caps them at half a frame / 0.02 screen and 4 px CoC);
+ * structured murk at half strength at most. Anti-aliasing is the cheap post edge AA (Post.fxaa) on
+ * all levels; MSAA (measured as very expensive here) only on Ultra. Dynamic resolution floors are
+ * 0.75 (Low 0.7) so the image never turns visibly soft.
+ */
 export const QUALITY: readonly QualityPreset[] = [
   {
     name: 'Low', pixelBudget: 0.5e6, dprCap: 1, resFloor: 0.7, msaa: 0,
@@ -56,22 +62,22 @@ export const QUALITY: readonly QualityPreset[] = [
     envSize: 64, envEvery: 4, shadowSize: 512, shadowEvery: 4,
   },
   {
-    name: 'Medium', pixelBudget: 1.1e6, dprCap: 1.5, resFloor: 0.65, msaa: 0,
-    motionBlur: true, dof: false, fogStructure: 1, flashCurtains: true, ghosts: false, starburst: true,
+    name: 'Medium', pixelBudget: 1.1e6, dprCap: 1.5, resFloor: 0.75, msaa: 0,
+    motionBlur: false, dof: false, fogStructure: 0.4, flashCurtains: true, ghosts: false, starburst: false,
     fftSize: 256, oceanPatch: 24, waveShadow: true,
     spray: 0.7, rain: 0.6,
     envSize: 128, envEvery: 3, shadowSize: 512, shadowEvery: 3,
   },
   {
-    name: 'High', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.6, msaa: 0,
-    motionBlur: true, dof: true, fogStructure: 1, flashCurtains: true, ghosts: true, starburst: true,
+    name: 'High', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.75, msaa: 0,
+    motionBlur: false, dof: false, fogStructure: 0.5, flashCurtains: true, ghosts: false, starburst: false,
     fftSize: 256, oceanPatch: 32, waveShadow: true,
     spray: 1, rain: 0.8,
     envSize: 128, envEvery: 2, shadowSize: 1024, shadowEvery: 2,
   },
   {
-    name: 'Ultra', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.55, msaa: 4,
-    motionBlur: true, dof: true, fogStructure: 1, flashCurtains: true, ghosts: true, starburst: true,
+    name: 'Ultra', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.75, msaa: 4,
+    motionBlur: true, dof: true, fogStructure: 0.5, flashCurtains: true, ghosts: false, starburst: false,
     fftSize: 256, oceanPatch: 32, waveShadow: true,
     spray: 1, rain: 1,
     envSize: 128, envEvery: 1, shadowSize: 1024, shadowEvery: 1,

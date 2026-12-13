@@ -92,10 +92,9 @@ export class Settings {
     this.root.append(gear, panel);
     gear.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (document.pointerLockElement) document.exitPointerLock();
       this.root.classList.toggle('open');
     });
-    // Clicks and touches inside the menu must not reach the canvas (pointer lock, orbit, overlay).
+    // Clicks and touches inside the menu must not reach the canvas (orbit drag, overlay).
     for (const ev of ['click', 'mousedown', 'touchstart', 'touchmove', 'touchend', 'pointerdown']) {
       this.root.addEventListener(ev, (e) => e.stopPropagation());
     }

@@ -15,6 +15,8 @@ export const worldUniforms = {
   lmFlashDir: lighting.flashDir,
   lmFlashColor: lighting.flashColor,
   lmFlashSky: lighting.flashSky,
+  lmSunDir: lighting.sunDir,
+  lmSunColor: lighting.sunColor,
   lmTime: lighting.time,
   lmDisp0: { value: null as THREE.Texture | null },
   lmDisp1: { value: null as THREE.Texture | null },
@@ -28,6 +30,8 @@ uniform float lmFogDensity;
 uniform vec3 lmFlashDir;
 uniform vec3 lmFlashColor;
 uniform float lmFlashSky;
+uniform vec3 lmSunDir;
+uniform vec3 lmSunColor;
 uniform float lmTime;
 varying vec3 vLmW;
 float lmHash(vec2 p) {
@@ -46,7 +50,12 @@ vec3 lmFlashIn(vec3 v) {
   vec2 a = normalize(v.xz + 1e-5);
   vec2 b = normalize(lmFlashDir.xz + 1e-5);
   float fw = clamp(dot(a, b), 0.0, 1.0);
-  return vec3(0.55, 0.6, 0.75) * lmFlashSky * (0.03 + 0.5 * fw * fw * fw) + lmFlashColor * (0.02 + 0.06 * pow(fw, 6.0));
+  // + lighting.ts sunInscatter (sunAzim law), so landmarks fog toward the same sun-side haze as the sky.
+  float hl = length(v.xz);
+  float da = 1.0 - dot(v.xz / max(hl, 1e-5), normalize(lmSunDir.xz + 1e-5));
+  float az = mix(0.15, 0.8 * exp(-da * 14.0) + 0.2 * exp(-da * 2.5), smoothstep(0.05, 0.5, hl));
+  return vec3(0.55, 0.6, 0.75) * lmFlashSky * (0.03 + 0.5 * fw * fw * fw) + lmFlashColor * (0.02 + 0.06 * pow(fw, 6.0))
+       + lmSunColor * az;
 }
 vec3 lmFog(vec3 col) {
   vec3 d = vLmW - cameraPosition;
