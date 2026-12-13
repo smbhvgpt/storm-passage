@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="theme-color" content="#000000" />
+<title>Storm Passage</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  body { position: fixed; inset: 0; touch-action: none; }
+  #app canvas { display: block; cursor: crosshair; touch-action: none; }
+  /* iOS: 100vh includes the hidden toolbar; the dynamic viewport is what is actually visible. */
+  @supports (height: 100dvh) { #app canvas { height: 100dvh !important; } }
+  .start { position: fixed; inset: 0; display: flex; align-items: flex-end; justify-content: flex-start;
+    padding: 0 6vw calc(7vh + env(safe-area-inset-bottom)) calc(6vw + env(safe-area-inset-left));
+    background: linear-gradient(to top, rgba(0,0,0,0.55), rgba(0,0,0,0) 45%); color: #d9dee2; cursor: pointer;
+    font: 500 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.12em; transition: opacity 0.8s; z-index: 5; }
+  .start.hidden { opacity: 0; pointer-events: none; }
+  .start .title { font-size: 22px; letter-spacing: 0.42em; color: #f2f4f5; }
+  .start .sub { margin-top: 6px; color: #e8b56a; }
+  .start .keys { margin-top: 18px; color: #8a949b; font-size: 11px; letter-spacing: 0.08em; }
+  .start .keys-touch, body.touch .start .keys-desk { display: none; }
+  body.touch .start .keys-touch { display: block; }
+
+  .hud { position: fixed; inset: 0; pointer-events: none; color: rgba(225,230,233,0.72);
+    font: 500 11px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.1em; text-shadow: 0 1px 2px rgba(0,0,0,0.8); }
+  .hud-text { position: absolute; left: calc(22px + env(safe-area-inset-left)); bottom: calc(18px + env(safe-area-inset-bottom)); display: flex; gap: 22px; }
+  .helm { position: absolute; right: calc(22px + env(safe-area-inset-right)); bottom: calc(18px + env(safe-area-inset-bottom));
+    display: flex; align-items: flex-end; gap: 18px; }
+  .helm-thr, .helm-rud { display: flex; flex-direction: column; align-items: center; gap: 7px; }
+  .helm span { min-width: 9.5em; text-align: center; }
+  .thr-track { position: relative; width: 6px; height: 64px; background: rgba(225,230,233,0.12); border-radius: 3px; }
+  .thr-zero { position: absolute; left: -4px; right: -4px; bottom: 33%; height: 1px; background: rgba(225,230,233,0.55); }
+  .thr-ahead, .thr-astern { position: absolute; left: 0; right: 0; border-radius: 3px; transition: transform 0.06s linear; }
+  .thr-ahead { bottom: 33%; height: 67%; transform-origin: 50% 100%; background: rgba(232,181,106,0.85); transform: scaleY(0); }
+  .thr-astern { top: 67%; height: 33%; transform-origin: 50% 0%; background: rgba(150,190,220,0.8); transform: scaleY(0); }
+  .rud-track { position: relative; width: 110px; height: 6px; background: rgba(225,230,233,0.12); border-radius: 3px; }
+  .rud-mid { position: absolute; left: 50%; top: -4px; bottom: -4px; width: 1px; background: rgba(225,230,233,0.45); }
+  .rud-needle { position: absolute; left: calc(50% - 2px); top: -5px; width: 4px; height: 16px; border-radius: 2px;
+    background: rgba(232,181,106,0.95); transition: transform 0.05s linear; }
+  body.nohud .hud { display: none; }
+  .helm { transition: opacity 0.8s; }
+  body:not(.at-helm) .helm { opacity: 0; }
+  /* Phones/tablets (and narrow windows): the stick owns the lower left; readout goes top centre. */
+  @media (max-width: 520px) { .helm { gap: 10px; } .helm span { min-width: 6.5em; } .helm-thr span { min-width: 0; } }
+  @media (max-width: 760px) { .hud-text { left: 50% !important; transform: translateX(-50%); bottom: auto !important; top: calc(16px + env(safe-area-inset-top)); gap: 16px; white-space: nowrap; } }
+  body.touch .hud-text { left: 50%; transform: translateX(-50%); bottom: auto; top: calc(16px + env(safe-area-inset-top)); gap: 16px; white-space: nowrap; }
+
+  .settings { position: fixed; left: calc(14px + env(safe-area-inset-left)); top: calc(14px + env(safe-area-inset-top)); z-index: 6;
+    font: 500 11px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.1em; color: rgba(225,230,233,0.85); }
+  .settings .gear { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 17px; cursor: pointer;
+    background: rgba(10,14,18,0.35); color: rgba(225,230,233,0.6); transition: color 0.2s, background 0.2s; }
+  .settings .gear:hover, .settings.open .gear { color: #f2f4f5; background: rgba(10,14,18,0.6); }
+  .settings-panel { display: none; margin-top: 8px; padding: 12px 14px; min-width: 190px; background: rgba(8,11,14,0.78);
+    border: 1px solid rgba(225,230,233,0.1); border-radius: 6px; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+  .settings.open .settings-panel { display: grid; gap: 10px; }
+  .settings-panel label { display: flex; align-items: center; gap: 10px; cursor: pointer; text-transform: uppercase; }
+  .settings-panel input { accent-color: #e8b56a; width: 15px; height: 15px; margin: 0; }
+  body.touch .settings .gear { width: 42px; height: 42px; border-radius: 21px; }
+  body.touch .settings-panel label { padding: 4px 0; }
+
+  /* Graphics quality: segmented four-step slider (start-up picker and gear menu). */
+  .qslider { position: relative; display: grid; grid-template-columns: repeat(4, 1fr); padding: 3px; border-radius: 6px;
+    background: rgba(225,230,233,0.06); border: 1px solid rgba(225,230,233,0.12); touch-action: none; }
+  .qslider-thumb { position: absolute; left: 3px; top: 3px; bottom: 3px; width: calc((100% - 6px) / 4); border-radius: 4px;
+    background: rgba(232,181,106,0.16); border: 1px solid rgba(232,181,106,0.7); box-sizing: border-box;
+    transition: transform 0.22s cubic-bezier(.3,.7,.2,1); pointer-events: none; }
+  .qslider-step { position: relative; z-index: 1; padding: 9px 0; border: 0; background: none; cursor: pointer;
+    color: rgba(225,230,233,0.55); font: 500 10px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.12em;
+    text-transform: uppercase; transition: color 0.2s; border-radius: 4px; outline: none; }
+  .qslider-step:hover { color: rgba(242,244,245,0.85); }
+  .qslider-step.on { color: #f2f4f5; }
+  .qslider-step:focus-visible { box-shadow: 0 0 0 1px rgba(242,244,245,0.5); }
+  .qslider-step.rec::after { content: ''; position: absolute; left: 50%; bottom: 2px; width: 3px; height: 3px; margin-left: -1.5px;
+    border-radius: 50%; background: #e8b56a; }
+  body.touch .qslider-step { padding: 13px 0; }
+
+  .qpick { position: fixed; inset: 0; z-index: 8; display: flex; align-items: center; justify-content: center;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    background: rgba(0,0,0,0.35); opacity: 0; transition: opacity 0.35s; color: #d9dee2;
+    font: 500 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.1em; }
+  .qpick.shown { opacity: 1; }
+  .qpick-card { width: min(380px, 86vw); padding: 22px 22px 18px; display: grid; gap: 12px; border-radius: 8px;
+    background: rgba(8,11,14,0.72); border: 1px solid rgba(225,230,233,0.1);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transform: translateY(6px); transition: transform 0.35s; }
+  .qpick.shown .qpick-card { transform: none; }
+  .qpick-title { font-size: 12px; letter-spacing: 0.42em; color: #f2f4f5; }
+  .qpick-ends { display: flex; justify-content: space-between; margin-top: -6px; color: rgba(225,230,233,0.35); font-size: 9px; letter-spacing: 0.14em; }
+  .qpick-hint { min-height: 1.5em; color: #e8b56a; text-transform: uppercase; font-size: 10px; letter-spacing: 0.14em; }
+  .qpick-play { margin-top: 2px; padding: 11px 0; border-radius: 6px; cursor: pointer; border: 1px solid rgba(232,181,106,0.75);
+    background: rgba(232,181,106,0.14); color: #f2f4f5; font: 500 12px/1 ui-monospace, "SF Mono", Menlo, monospace;
+    letter-spacing: 0.36em; text-transform: uppercase; transition: background 0.2s; outline: none; }
+  .qpick-play:hover, .qpick-play:focus-visible { background: rgba(232,181,106,0.26); }
+  .qpick-note { color: rgba(225,230,233,0.38); font-size: 9.5px; letter-spacing: 0.08em; }
+
+  .qtoast { position: fixed; left: 50%; top: calc(14px + env(safe-area-inset-top)); z-index: 7; display: flex; align-items: center; gap: 12px;
+    padding: 8px 10px 8px 14px; border-radius: 6px; background: rgba(8,11,14,0.78); border: 1px solid rgba(225,230,233,0.1);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: rgba(225,230,233,0.85); white-space: nowrap;
+    font: 500 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.08em;
+    transform: translate(-50%, -8px); opacity: 0; transition: opacity 0.35s, transform 0.35s; }
+  .qtoast.shown { opacity: 1; transform: translate(-50%, 0); }
+  .qtoast button { padding: 6px 10px; border-radius: 4px; cursor: pointer; font: inherit; letter-spacing: 0.12em; text-transform: uppercase;
+    border: 1px solid rgba(225,230,233,0.18); background: none; color: rgba(225,230,233,0.7); }
+  .qtoast .qtoast-yes { border-color: rgba(232,181,106,0.7); color: #f2f4f5; background: rgba(232,181,106,0.14); }
+  @media (max-width: 520px) { .qtoast { white-space: normal; max-width: 92vw; } }
+
+  .settings-quality { display: grid; gap: 7px; padding-bottom: 10px; margin-bottom: 2px; border-bottom: 1px solid rgba(225,230,233,0.08); min-width: 250px; }
+  .settings-qhead { display: flex; justify-content: space-between; }
+  .settings-qhint { color: #e8b56a; text-transform: uppercase; font-size: 9.5px; }
+  .settings-quality .qslider-step { font-size: 9px; letter-spacing: 0.06em; }
+
+  .fps-readout { display: none; position: fixed; right: calc(16px + env(safe-area-inset-right)); top: calc(16px + env(safe-area-inset-top)); z-index: 6;
+    pointer-events: none; color: rgba(225,230,233,0.72); text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+    font: 500 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.1em; }
+  body.showfps .fps-readout { display: block; }
+
+  .stick { display: none; position: fixed; left: calc(28px + env(safe-area-inset-left)); bottom: calc(28px + env(safe-area-inset-bottom));
+    width: 132px; height: 132px; z-index: 4; pointer-events: none; }
+  body.touch .stick { display: block; }
+  .stick-ring { position: absolute; inset: 0; border-radius: 50%; border: 1px solid rgba(225,230,233,0.28); background: rgba(10,14,18,0.18); }
+  .stick-knob { position: absolute; left: 41px; top: 41px; width: 50px; height: 50px; border-radius: 50%;
+    background: rgba(225,230,233,0.22); border: 1px solid rgba(225,230,233,0.45); transition: transform 0.12s ease-out; }
+  .stick.held .stick-knob { transition: none; background: rgba(232,181,106,0.35); border-color: rgba(232,181,106,0.8); }
+  .stick span { position: absolute; left: 0; right: 0; text-align: center; color: rgba(225,230,233,0.45);
+    font: 500 9px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.14em; }
+  .stick-up { top: -14px; } .stick-dn { bottom: -14px; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

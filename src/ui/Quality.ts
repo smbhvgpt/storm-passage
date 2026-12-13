@@ -1,0 +1,441 @@
+/**
+ * Graphics quality levels, device-based recommendation, the start-up picker and the
+ * "running slowly" toast. The presets are plain data; main.ts applies them (all live: no reload).
+ */
+
+export type QualityLevel = 0 | 1 | 2 | 3;
+export const QUALITY_NAMES = ['Low', 'Medium', 'High', 'Ultra'] as const;
+export const QUALITY_HINTS = ['smoothest', 'balanced', 'sharp', 'cinematic'] as const;
+
+export interface QualityPreset {
+  name: (typeof QUALITY_NAMES)[number];
+  /** Render pixel budget (drawing-buffer pixels before dynamic resolution). */
+  pixelBudget: number;
+  /** devicePixelRatio cap. */
+  dprCap: number;
+  /** Dynamic resolution floor (fraction of the budgeted size). */
+  resFloor: number;
+  /** MSAA samples of the HDR scene target (0 = off). */
+  msaa: number;
+  // Post
+  motionBlur: boolean;
+  dof: boolean;
+  /** Structured murk (rain bands / spindrift sheets in the fog); 0 skips its noise loop. */
+  fogStructure: number;
+  flashCurtains: boolean;
+  ghosts: boolean;
+  starburst: boolean;
+  // Ocean
+  /** GPU FFT resolution per cascade (256 or 128; 128 drops only sub-0.45 m capillary chop). */
+  fftSize: 256 | 128;
+  /** CDLOD patch resolution (quads per node side; even). */
+  oceanPatch: number;
+  /** Heightfield wave shadowing of the lamps on the sea. */
+  waveShadow: boolean;
+  // Particles
+  /** Spray emission multiplier (CPU emitters and self-spawned spindrift). */
+  spray: number;
+  /** Rain drop count multiplier. */
+  rain: number;
+  // Lighting
+  /** Sky cubemap face size and refresh interval (frames; always refreshed during a flash). */
+  envSize: number;
+  envEvery: number;
+  /** Boat lamp shadow map size and refresh interval (frames; the light rides with its casters). */
+  shadowSize: number;
+  shadowEvery: number;
+}
+
+/** Index = QualityLevel. Ultra is exactly the original full look. */
+export const QUALITY: readonly QualityPreset[] = [
+  {
+    name: 'Low', pixelBudget: 0.5e6, dprCap: 1, resFloor: 0.7, msaa: 0,
+    motionBlur: false, dof: false, fogStructure: 0, flashCurtains: false, ghosts: false, starburst: false,
+    fftSize: 128, oceanPatch: 16, waveShadow: false,
+    spray: 0.45, rain: 0.4,
+    envSize: 64, envEvery: 4, shadowSize: 512, shadowEvery: 4,
+  },
+  {
+    name: 'Medium', pixelBudget: 1.1e6, dprCap: 1.5, resFloor: 0.65, msaa: 0,
+    motionBlur: true, dof: false, fogStructure: 1, flashCurtains: true, ghosts: false, starburst: true,
+    fftSize: 256, oceanPatch: 24, waveShadow: true,
+    spray: 0.7, rain: 0.6,
+    envSize: 128, envEvery: 3, shadowSize: 512, shadowEvery: 3,
+  },
+  {
+    name: 'High', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.6, msaa: 0,
+    motionBlur: true, dof: true, fogStructure: 1, flashCurtains: true, ghosts: true, starburst: true,
+    fftSize: 256, oceanPatch: 32, waveShadow: true,
+    spray: 1, rain: 0.8,
+    envSize: 128, envEvery: 2, shadowSize: 1024, shadowEvery: 2,
+  },
+  {
+    name: 'Ultra', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.55, msaa: 4,
+    motionBlur: true, dof: true, fogStructure: 1, flashCurtains: true, ghosts: true, starburst: true,
+    fftSize: 256, oceanPatch: 32, waveShadow: true,
+    spray: 1, rain: 1,
+    envSize: 128, envEvery: 1, shadowSize: 1024, shadowEvery: 1,
+  },
+];
+
+const STORE = 'storm-passage.quality.v1';
+
+export function isQualityLevel(v: unknown): v is QualityLevel {
+  return v === 0 || v === 1 || v === 2 || v === 3;
+}
+
+/** Stored choice, or null on a first visit (then the picker is shown). */
+export function loadQuality(): QualityLevel | null {
+  try {
+    const s = localStorage.getItem(STORE);
+    const v = Number(s);
+    return s !== null && isQualityLevel(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveQuality(l: QualityLevel): void {
+  try {
+    localStorage.setItem(STORE, String(l));
+  } catch {
+    /* private mode */
+  }
+}
+
+/** What the recommendation looks at (gathered by probeDevice, or made up in tests). */
+export interface DeviceInfo {
+  /** Unmasked GPU renderer string ('' if unavailable). */
+  gpu: string;
+  userAgent: string;
+  touchPoints: number;
+  /** navigator.hardwareConcurrency (0 = unknown). */
+  cores: number;
+  /** navigator.deviceMemory in GB (0 = unknown; Chrome caps at 8). */
+  memory: number;
+  /** Shorter / longer screen side in CSS px. */
+  screenMin: number;
+  screenMax: number;
+  coarsePointer: boolean;
+}
+
+export function probeDevice(gl: WebGLRenderingContext | WebGL2RenderingContext): DeviceInfo {
+  let gpu = '';
+  try {
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    gpu = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) ?? '');
+  } catch {
+    /* blocked */
+  }
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const sw = window.screen?.width || window.innerWidth;
+  const sh = window.screen?.height || window.innerHeight;
+  return {
+    gpu,
+    userAgent: nav.userAgent || '',
+    touchPoints: nav.maxTouchPoints || 0,
+    cores: nav.hardwareConcurrency || 0,
+    memory: nav.deviceMemory || 0,
+    screenMin: Math.min(sw, sh),
+    screenMax: Math.max(sw, sh),
+    coarsePointer: !!window.matchMedia?.('(pointer: coarse)').matches,
+  };
+}
+
+/** Best-guess level for a device. Pure (unit-testable). */
+export function recommendQuality(d: DeviceInfo): QualityLevel {
+  const ua = d.userAgent;
+  const g = d.gpu;
+  // Software rasterisers: anything above Low is a slideshow.
+  if (/swiftshader|llvmpipe|softpipe|basic render|microsoft basic/i.test(g)) return 0;
+  const iPadOS = /Macintosh/.test(ua) && d.touchPoints > 1; // iPadOS reports a desktop Mac UA
+  const mobileUA = /iPhone|iPod|Android|Mobile|Silk|Kindle/i.test(ua);
+  const tabletUA = /iPad|Tablet/i.test(ua) || iPadOS || (/Android/i.test(ua) && !/Mobile/i.test(ua));
+  const handheld = mobileUA || tabletUA || (d.coarsePointer && d.touchPoints > 0);
+  if (handheld) {
+    // Phones and small screens: Low. Tablets: Medium when they look recent, else Low.
+    if (d.screenMin < 600 && !tabletUA) return 0;
+    if (/Mali-[GT]?[0-7]\d\b|Adreno \(TM\) [3-5]\d\d|PowerVR/i.test(g)) return 0;
+    if ((d.cores > 0 && d.cores <= 4) || (d.memory > 0 && d.memory <= 3)) return 0;
+    return 1;
+  }
+  // Desktop / laptop by GPU family.
+  if (/Apple M\d|Apple GPU/i.test(g)) return 2; // Apple silicon Macs (Safari masks it as 'Apple GPU')
+  if (/NVIDIA|GeForce|Quadro|RTX|GTX/i.test(g)) {
+    if (/\bMX\s?\d|GT \d{3}\b|GTX (6|7|9)\d0\b|NVS|Quadro (K|P)\d{3}\b/i.test(g)) return 1;
+    if (/GTX 10[56]0|GTX 16[56]0\b(?! Ti)/i.test(g)) return 2;
+    return 3;
+  }
+  if (/Radeon|AMD|ATI/i.test(g)) {
+    // Integrated Radeon (Vega / 'Radeon(TM) Graphics' / 610M-780M) vs discrete RX / Pro.
+    if (/Radeon\s*(\(TM\)\s*)?(R\d|Vega|Graphics)|\b(6[0-9]0|7[0-8]0)M\b/i.test(g) && !/RX|Pro/i.test(g)) return 1;
+    if (/RX\s?(4[0-9]0|5[0-5]0)\b/i.test(g)) return 2;
+    return 3;
+  }
+  if (/Intel/i.test(g)) {
+    if (/Arc/i.test(g)) return 2;
+    if (/Iris/i.test(g)) return 1;
+    return 0; // HD / UHD Graphics
+  }
+  if (/Mali|Adreno|PowerVR/i.test(g)) return 0;
+  // Unknown (masked) GPU: go by the CPU as a proxy for the machine class.
+  if (d.cores >= 8 && (d.memory === 0 || d.memory >= 8)) return 2;
+  if (d.cores > 0 && d.cores <= 2) return 0;
+  return 1;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?: string): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+/** Elements that must not pass pointer/touch input to the canvas or the start card. */
+function swallowInput(root: HTMLElement): void {
+  for (const ev of ['click', 'mousedown', 'pointerdown', 'touchstart', 'touchmove', 'touchend', 'wheel']) {
+    root.addEventListener(ev, (e) => e.stopPropagation());
+  }
+}
+
+/**
+ * Four-step segmented slider (Low · Medium · High · Ultra) with a sliding thumb. Click / tap a
+ * step, drag along it, or use the arrow keys while it has focus.
+ */
+export class QualitySlider {
+  readonly root: HTMLDivElement;
+  private readonly thumb: HTMLDivElement;
+  private readonly steps: HTMLButtonElement[] = [];
+  private value: QualityLevel;
+  private dragging = false;
+
+  constructor(initial: QualityLevel, private readonly onChange: (l: QualityLevel) => void, recommended: QualityLevel | null = null) {
+    this.value = initial;
+    this.root = el('div', 'qslider');
+    this.root.setAttribute('role', 'radiogroup');
+    this.root.setAttribute('aria-label', 'Graphics quality');
+    this.thumb = el('div', 'qslider-thumb');
+    this.root.appendChild(this.thumb);
+    for (let i = 0; i < 4; i++) {
+      const b = el('button', 'qslider-step');
+      b.type = 'button';
+      b.setAttribute('role', 'radio');
+      b.textContent = QUALITY_NAMES[i];
+      if (recommended === i) {
+        b.classList.add('rec');
+        b.title = 'Recommended for this device';
+      }
+      b.addEventListener('click', () => this.set(i as QualityLevel, true));
+      this.steps.push(b);
+      this.root.appendChild(b);
+    }
+    this.root.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') this.set(Math.max(0, this.value - 1) as QualityLevel, true);
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') this.set(Math.min(3, this.value + 1) as QualityLevel, true);
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    // Drag / swipe along the track.
+    const pick = (x: number): void => {
+      const r = this.root.getBoundingClientRect();
+      const i = Math.max(0, Math.min(3, Math.floor(((x - r.left) / Math.max(r.width, 1)) * 4)));
+      this.set(i as QualityLevel, true);
+    };
+    this.root.addEventListener('pointerdown', (e) => {
+      // Select on press (with pointer capture the click may be retargeted to the track).
+      if (e.button !== 0) return;
+      this.dragging = true;
+      this.root.setPointerCapture?.(e.pointerId);
+      pick(e.clientX);
+    });
+    this.root.addEventListener('pointermove', (e) => {
+      if (this.dragging) pick(e.clientX);
+    });
+    const end = (): void => {
+      this.dragging = false;
+    };
+    this.root.addEventListener('pointerup', end);
+    this.root.addEventListener('pointercancel', end);
+    this.render();
+  }
+
+  get level(): QualityLevel {
+    return this.value;
+  }
+
+  set(l: QualityLevel, user = false): void {
+    if (l === this.value) return;
+    this.value = l;
+    this.render();
+    if (user) this.onChange(l);
+  }
+
+  focus(): void {
+    this.steps[this.value].focus({ preventScroll: true });
+  }
+
+  private render(): void {
+    this.thumb.style.transform = `translateX(${this.value * 100}%)`;
+    this.steps.forEach((b, i) => {
+      const on = i === this.value;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      b.tabIndex = on ? 0 : -1;
+    });
+    if (this.root.contains(document.activeElement)) this.steps[this.value].focus({ preventScroll: true });
+  }
+}
+
+/**
+ * First-run graphics card: shown when the player first takes the helm (no stored choice).
+ * Arrows change the level, Enter / Play starts. The scene keeps rendering behind it, so
+ * `onPreview` lets the caller apply each level live.
+ */
+export class QualityPicker {
+  private root: HTMLDivElement | null = null;
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+
+  get open(): boolean {
+    return this.root !== null;
+  }
+
+  show(initial: QualityLevel, recommended: QualityLevel, onPreview: (l: QualityLevel) => void, onPlay: (l: QualityLevel) => void): void {
+    if (this.root) return;
+    const root = el('div', 'qpick');
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-label', 'Graphics quality');
+    const card = el('div', 'qpick-card');
+    const title = el('div', 'qpick-title', 'GRAPHICS');
+    const hint = el('div', 'qpick-hint');
+    const setHint = (l: QualityLevel): void => {
+      hint.textContent = `${QUALITY_HINTS[l]}${l === recommended ? '  ·  recommended for this device' : ''}`;
+    };
+    const slider = new QualitySlider(initial, (l) => {
+      setHint(l);
+      onPreview(l);
+    }, recommended);
+    const ends = el('div', 'qpick-ends');
+    ends.append(el('span', '', '◂ smoother'), el('span', '', 'richer ▸'));
+    const play = el('button', 'qpick-play', 'Play');
+    play.type = 'button';
+    const note = el('div', 'qpick-note', 'Change it any time from the gear menu.');
+    card.append(title, slider.root, ends, hint, play, note);
+    root.appendChild(card);
+    swallowInput(root);
+    setHint(initial);
+    const go = (): void => {
+      const l = slider.level;
+      this.close();
+      onPlay(l);
+    };
+    play.addEventListener('click', go);
+    // Keys work anywhere while the card is up, and never reach the helm.
+    this.keyHandler = (e: KeyboardEvent): void => {
+      if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (document.activeElement && root.contains(document.activeElement) && document.activeElement !== play && e.key === ' ') return;
+        e.preventDefault();
+        go();
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown' || e.key === 'a') {
+        slider.set(Math.max(0, slider.level - 1) as QualityLevel, true);
+      } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'd') {
+        slider.set(Math.min(3, slider.level + 1) as QualityLevel, true);
+      } else if (e.key >= '1' && e.key <= '4') {
+        slider.set((Number(e.key) - 1) as QualityLevel, true);
+      } else {
+        return;
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    window.addEventListener('keydown', this.keyHandler, true);
+    document.body.appendChild(root);
+    this.root = root;
+    requestAnimationFrame(() => {
+      root.classList.add('shown');
+      play.focus({ preventScroll: true });
+    });
+  }
+
+  close(): void {
+    if (!this.root) return;
+    if (this.keyHandler) window.removeEventListener('keydown', this.keyHandler, true);
+    this.keyHandler = null;
+    const r = this.root;
+    this.root = null;
+    r.classList.remove('shown');
+    setTimeout(() => r.remove(), 400);
+  }
+}
+
+/**
+ * Small unobtrusive toast at the top centre with one action. Auto-dismisses after `ttl` seconds.
+ * Only one at a time.
+ */
+let toastEl: HTMLDivElement | null = null;
+let toastTimer = 0;
+export function showToast(text: string, action: string, onAction: () => void, ttl = 14): void {
+  dismissToast();
+  const t = el('div', 'qtoast');
+  t.setAttribute('role', 'status');
+  const msg = el('span', 'qtoast-msg', text);
+  const yes = el('button', 'qtoast-yes', action);
+  yes.type = 'button';
+  const no = el('button', 'qtoast-no', 'Keep');
+  no.type = 'button';
+  yes.addEventListener('click', () => {
+    dismissToast();
+    onAction();
+  });
+  no.addEventListener('click', () => dismissToast());
+  t.append(msg, yes, no);
+  swallowInput(t);
+  document.body.appendChild(t);
+  toastEl = t;
+  requestAnimationFrame(() => t.classList.add('shown'));
+  toastTimer = window.setTimeout(dismissToast, ttl * 1000);
+}
+
+export function dismissToast(): void {
+  clearTimeout(toastTimer);
+  const t = toastEl;
+  toastEl = null;
+  if (!t) return;
+  t.classList.remove('shown');
+  setTimeout(() => t.remove(), 400);
+}
+
+/**
+ * Watches the frame rate and offers one level down when the game stays below `minFps` for
+ * `seconds` even with the resolution at its floor. Never changes anything by itself; offers each
+ * level at most once per session. Call `sample` once per second.
+ */
+export class PerfWatch {
+  minFps = 24;
+  seconds = 8;
+  private slow = 0;
+  private readonly offered = new Set<number>();
+
+  /** Returns true when the toast should be offered now (and records the offer). */
+  sample(fps: number, level: QualityLevel, resAtFloor: boolean, active: boolean): boolean {
+    if (!active || level === 0 || this.offered.has(level)) {
+      this.slow = 0;
+      return false;
+    }
+    this.slow = fps < this.minFps && resAtFloor ? this.slow + 1 : 0;
+    if (this.slow < this.seconds) return false;
+    this.slow = 0;
+    this.offered.add(level);
+    return true;
+  }
+
+  /** Forget the slow streak (after a level change the numbers start over). */
+  reset(): void {
+    this.slow = 0;
+  }
+}
