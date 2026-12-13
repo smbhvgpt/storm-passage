@@ -31,16 +31,17 @@ npm run build      # produces dist/
 
 | Input | Action |
 | --- | --- |
-| Click / tap | Take the helm (locks the mouse on desktop, starts sound) |
+| Click / tap | Take the helm (starts sound) |
 | W / S or ↑ / ↓ | Throttle — hold to move the lever (stop → full in 1 s); it stays where you leave it |
 | A / D or ← / → | Wheel to port / starboard (springs back when released) |
 | X | Stop engine |
-| Mouse / drag | Orbit around the boat (it always stays centred; the camera turns with the boat) |
+| Left-drag | Orbit around the boat (it always stays centred; the camera turns with the boat) |
+| Double-click | Optional free look (mouse moves the view without holding); Esc releases it |
 | R | Reset the camera behind the boat |
 | Wheel / pinch | Zoom |
 | Touch (phones, iPad) | Left stick: throttle and wheel · drag: look · pinch: zoom |
 | Gear (top left) | Sound, lightning flashes (photosensitivity), encounters, instruments |
-| M / H / Esc | Sound · instruments · release the mouse |
+| M / H | Sound · instruments |
 
 Rare encounters (toggle in settings): whales surfacing and breaching near the boat, bioluminescent jellyfish and glowing plankton in the wake, and occasional rogue waves (12–16 m) that the boat has to ride.
 

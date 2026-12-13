@@ -72,13 +72,23 @@ export class Controls {
       <div class="start-inner">
         <div class="title">STORM PASSAGE</div>
         <div class="sub">${this.isTouch ? 'Tap' : 'Click'} to take the helm</div>
-        <div class="keys keys-desk">W / S&nbsp; throttle &nbsp;·&nbsp; A / D&nbsp; wheel &nbsp;·&nbsp; X&nbsp; stop &nbsp;·&nbsp; mouse&nbsp; look &nbsp;·&nbsp; wheel&nbsp; zoom &nbsp;·&nbsp; R&nbsp; reset view &nbsp;·&nbsp; M&nbsp; sound &nbsp;·&nbsp; H&nbsp; hud &nbsp;·&nbsp; Esc&nbsp; release</div>
+        <div class="keys keys-desk">W / S&nbsp; throttle &nbsp;·&nbsp; A / D&nbsp; wheel &nbsp;·&nbsp; X&nbsp; stop &nbsp;·&nbsp; drag&nbsp; look &nbsp;·&nbsp; wheel&nbsp; zoom &nbsp;·&nbsp; R&nbsp; reset view &nbsp;·&nbsp; M&nbsp; sound &nbsp;·&nbsp; H&nbsp; hud &nbsp;·&nbsp; double-click&nbsp; free look</div>
         <div class="keys keys-touch">left stick&nbsp; throttle &amp; wheel &nbsp;·&nbsp; drag&nbsp; look &nbsp;·&nbsp; pinch&nbsp; zoom</div>
       </div>`;
     document.body.appendChild(this.overlay);
     this.overlay.addEventListener('click', () => this.begin());
     canvas.addEventListener('click', () => {
-      if (!this.isTouch && document.pointerLockElement !== canvas) this.begin();
+      if (!this.isTouch && !this.started) this.begin();
+    });
+    // Mouse look is drag-to-orbit (left button held). Double-click toggles an optional free look
+    // (pointer lock) for players who prefer it; Esc releases it.
+    canvas.addEventListener('dblclick', () => {
+      if (this.isTouch || !this.started) return;
+      if (document.pointerLockElement === canvas) document.exitPointerLock?.();
+      else {
+        const p = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        p?.catch?.(() => {});
+      }
     });
     // Physical key positions (e.code), so WASD works on any layout and a modifier pressed
     // mid-hold can't change the key-up value and leave a key stuck.
@@ -116,11 +126,6 @@ export class Controls {
     this.overlay.classList.add('hidden');
     document.body.classList.add('at-helm');
     void this.audio.start();
-    if (!this.isTouch) {
-      // Chrome returns a promise that rejects if the lock is refused (e.g. right after a reload).
-      const p = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
-      p?.catch?.(() => {});
-    }
   }
 
   private onPress(k: string): void {
