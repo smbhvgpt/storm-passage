@@ -1,5 +1,6 @@
 export interface HudState {
   speed: number;
+  /** Boat heading (rad, direction (sin h, cos h)); shown by the compass ribbon, kept for callers. */
   heading: number;
   throttle: number;
   rudder: number;
@@ -13,7 +14,6 @@ export interface HudState {
  */
 export class Hud {
   private readonly el: HTMLDivElement;
-  private readonly hdg: HTMLSpanElement;
   private readonly spd: HTMLSpanElement;
   private readonly wnd: HTMLSpanElement;
   private readonly thrText: HTMLSpanElement;
@@ -30,7 +30,7 @@ export class Hud {
     this.el = document.createElement('div');
     this.el.className = 'hud';
     this.el.innerHTML = `
-      <div class="hud-text"><span class="h-hdg"></span><span class="h-spd"></span><span class="h-wnd"></span></div>
+      <div class="hud-text"><span class="h-spd"></span><span class="h-wnd"></span></div>
       <div class="helm">
         <div class="helm-thr"><div class="thr-track"><div class="thr-zero"></div><div class="thr-ahead"></div><div class="thr-astern"></div></div><span class="h-thr"></span></div>
         <div class="helm-rud"><div class="rud-track"><div class="rud-mid"></div><div class="rud-needle"></div></div><span class="h-rud"></span></div>
@@ -41,7 +41,6 @@ export class Hud {
     this.fpsEl.className = 'fps-readout';
     document.body.appendChild(this.fpsEl);
     const q = <T extends HTMLElement>(s: string): T => this.el.querySelector(s) as T;
-    this.hdg = q('.h-hdg');
     this.spd = q('.h-spd');
     this.wnd = q('.h-wnd');
     this.thrText = q('.h-thr');
@@ -75,10 +74,7 @@ export class Hud {
     if (this.acc < 0.1) return;
     this.acc = 0;
     const kn = s.speed * 1.94384;
-    // three.js: heading measured from +Z toward +X. Treat -Z as north, +X as west so the compass reads naturally.
-    let hdg = Math.round(180 - (s.heading * 180) / Math.PI) % 360;
-    if (hdg < 0) hdg += 360;
-    this.hdg.textContent = `HDG ${hdg.toFixed(0).padStart(3, '0')}°`;
+    // Heading is read off the compass ribbon (Compass.ts), not repeated here.
     this.spd.textContent = `${kn.toFixed(1)} KN`;
     this.wnd.textContent = `WIND ${(s.wind * 1.94384).toFixed(0)} KN`;
   }

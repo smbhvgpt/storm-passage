@@ -17,7 +17,7 @@
   @supports (height: 100dvh) { #app canvas { height: 100dvh !important; } }
   .start { position: fixed; inset: 0; display: flex; align-items: flex-end; justify-content: flex-start;
     padding: 0 6vw calc(7vh + env(safe-area-inset-bottom)) calc(6vw + env(safe-area-inset-left));
-    background: linear-gradient(to top, rgba(0,0,0,0.55), rgba(0,0,0,0) 45%); color: #d9dee2; cursor: pointer;
+    background: linear-gradient(to top, rgba(0,0,0,0.6), rgba(0,0,0,0.25) 50%, rgba(0,0,0,0) 75%); color: #d9dee2; cursor: pointer;
     font: 500 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.12em; transition: opacity 0.8s; z-index: 5; }
   .start.hidden { opacity: 0; pointer-events: none; }
   .start .title { font-size: 22px; letter-spacing: 0.42em; color: #f2f4f5; }
@@ -97,7 +97,8 @@
   .qpick-play:hover, .qpick-play:focus-visible { background: rgba(232,181,106,0.26); }
   .qpick-note { color: rgba(225,230,233,0.38); font-size: 9.5px; letter-spacing: 0.08em; }
 
-  .qtoast { position: fixed; left: 50%; top: calc(14px + env(safe-area-inset-top)); z-index: 7; display: flex; align-items: center; gap: 12px;
+  /* Below the compass ribbon (top centre), not over it. */
+  .qtoast { position: fixed; left: 50%; top: calc(80px + env(safe-area-inset-top)); z-index: 7; display: flex; align-items: center; gap: 12px;
     padding: 8px 10px 8px 14px; border-radius: 6px; background: rgba(8,11,14,0.78); border: 1px solid rgba(225,230,233,0.1);
     backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: rgba(225,230,233,0.85); white-space: nowrap;
     font: 500 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.08em;
@@ -118,6 +119,16 @@
     font: 500 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.1em; }
   body.showfps .fps-readout { display: block; }
 
+  /* Passage orders strip (PassageUi): keep clear of the compass ribbon. Desktop: top left, narrowed
+     to the space left of the ribbon. Phones / touch / narrow windows (where the ~190 px status line
+     would reach the 360 px ribbon): centred below the ribbon. */
+  .pz-strip { max-width: calc(50vw - 250px) !important; }
+  @media (max-width: 900px) {
+    .pz-strip { left: 50% !important; transform: translateX(-50%); top: calc(96px + env(safe-area-inset-top)) !important;
+      max-width: calc(100vw - 140px) !important; justify-items: center; text-align: center; }
+  }
+  body.touch .pz-strip { left: 50% !important; transform: translateX(-50%); top: calc(96px + env(safe-area-inset-top)) !important;
+    max-width: calc(100vw - 140px) !important; justify-items: center; text-align: center; }
   .stick { display: none; position: fixed; left: calc(28px + env(safe-area-inset-left)); bottom: calc(28px + env(safe-area-inset-bottom));
     width: 132px; height: 132px; z-index: 4; pointer-events: none; }
   body.touch .stick { display: block; }

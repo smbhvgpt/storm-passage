@@ -23,6 +23,8 @@ export class Discovery {
   rearm = 1100;
   /** Called on first discovery (index into the landmark list). */
   onDiscover: ((index: number) => void) | null = null;
+  /** Called on every approach that shows a caption: first discovery (first = true) or a revisit. */
+  onApproach: ((index: number, first: boolean) => void) | null = null;
   readonly charted = new Set<string>();
 
   private readonly el: HTMLDivElement;
@@ -42,6 +44,7 @@ export class Discovery {
     }
     this.armed = defs.map(() => true);
     const el = document.createElement('div');
+    el.className = 'disc-caption';
     el.setAttribute('aria-live', 'polite');
     Object.assign(el.style, {
       position: 'fixed',
@@ -89,6 +92,7 @@ export class Discovery {
           this.save();
           this.onDiscover?.(i);
         }
+        this.onApproach?.(i, first);
         this.queue.push({
           title: def.name,
           sub: `${def.characteristic} · ${def.note}`,

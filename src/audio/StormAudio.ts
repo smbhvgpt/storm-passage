@@ -457,6 +457,11 @@ const K = {
   monsterRoar: 0.34,
   monsterSub: 0.3,
   monsterCrash: 0.24,
+  // Encounter cues (quiet: telegraphs, not events).
+  whaleBlow: 0.11,
+  whaleTone: 0.05,
+  radioSquelch: 0.02,
+  seaRumble: 0.16,
 };
 
 /** Rigging whistle bands at 24 m/s (Strouhal: f ≈ 0.2·U/d for d ≈ 5–15 mm wires; 310 Hz = deckhouse moan). */
@@ -1083,6 +1088,144 @@ export class StormAudio {
       src.stop(now + 4);
       this.autoDisconnect(src, lp, eg, ws);
     }
+  }
+
+  /**
+   * A whale's blow: a breathy filtered-noise exhale (~1.5 s) with a low tonal hint, quiet, panned to
+   * `bearing` (world azimuth atan2(dx, dz) from the camera, like slam()/thunder()) and softened and
+   * darkened with distance. Arrives after distance / 343 s.
+   */
+  whaleBlow(bearing: number, distanceM: number): void {
+    const g = this.g;
+    if (!g) return;
+    const ctx = g.ctx;
+    const rng = this.rng;
+    const d = Math.max(20, Number.isFinite(distanceM) ? distanceM : 200);
+    const t = ctx.currentTime + 0.01 + Math.min(1.2, d / SPEED_OF_SOUND);
+    const near = clamp(60 / d, 0, 1);
+    const amp = Math.pow(clamp(50 / d, 0.1, 1.2), 0.8);
+    const end = t + 2.6;
+    const pan = this.makePanner(Number.isFinite(bearing) ? bearing : this.lookAz, 0.7, end);
+    pan.connect(g.buses.fx);
+    const send = this.sendGain(0.12 + 0.25 * (1 - near));
+    pan.connect(send);
+
+    // Exhale: noise through a soft band that slides down as the breath empties.
+    const src = ctx.createBufferSource();
+    src.buffer = g.pink;
+    src.loop = true; // random start offset: loop so the envelope, not the buffer, ends it
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 0.7;
+    bp.frequency.setValueAtTime(850, t);
+    bp.frequency.setTargetAtTime(420, t + 0.15, 0.5);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.Q.value = 0.5;
+    lp.frequency.value = 700 + 1500 * near; // air and spray take the top off a distant blow
+    const eg = ctx.createGain();
+    const a = K.whaleBlow * amp * rng.range(0.85, 1.05);
+    eg.gain.setValueAtTime(0, t);
+    eg.gain.linearRampToValueAtTime(a, t + 0.12); // comfort: no click, a whoosh
+    eg.gain.setTargetAtTime(a * 0.55, t + 0.15, 0.25);
+    eg.gain.setTargetAtTime(0, t + 0.6, 0.35);
+    src.connect(bp).connect(lp).connect(eg).connect(pan);
+    src.start(t, rng.next() * 6);
+    src.stop(end);
+    this.autoDisconnect(src, bp, lp, eg);
+
+    // Low tonal hint: a soft hollow tone under the breath, sagging in pitch.
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    const f0 = rng.range(88, 104);
+    osc.frequency.setValueAtTime(f0, t);
+    osc.frequency.setTargetAtTime(f0 * 0.78, t + 0.1, 0.5);
+    const og = ctx.createGain();
+    const ta = K.whaleTone * amp;
+    og.gain.setValueAtTime(0, t);
+    og.gain.linearRampToValueAtTime(ta, t + 0.2);
+    og.gain.setTargetAtTime(0, t + 0.45, 0.3);
+    osc.connect(og).connect(pan);
+    osc.start(t);
+    osc.stop(end);
+    this.autoDisconnect(osc, og);
+    // Free the panner/send once both have ended.
+    const keeper = ctx.createConstantSource();
+    keeper.offset.value = 0;
+    keeper.connect(pan);
+    keeper.start(t);
+    keeper.stop(end + 0.5);
+    keeper.onended = () => {
+      keeper.disconnect();
+      pan.disconnect();
+      send.disconnect();
+    };
+  }
+
+  /**
+   * VHF squelch: a very short, quiet band-passed noise click (~90 ms, mid band only, rounded edges)
+   * as a radio line opens. Centre (it's the wheelhouse set).
+   */
+  radioSquelch(): void {
+    const g = this.g;
+    if (!g) return;
+    const ctx = g.ctx;
+    const rng = this.rng;
+    const t = ctx.currentTime + 0.01;
+    const src = ctx.createBufferSource();
+    src.buffer = g.white;
+    src.loop = true; // random start offset: loop so the envelope, not the buffer, ends it
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 1.1;
+    bp.frequency.value = rng.range(1150, 1350);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.Q.value = 0.5;
+    lp.frequency.value = 2400; // no harsh highs
+    const eg = ctx.createGain();
+    eg.gain.setValueAtTime(0, t);
+    eg.gain.linearRampToValueAtTime(K.radioSquelch, t + 0.008);
+    eg.gain.setValueAtTime(K.radioSquelch, t + 0.05);
+    eg.gain.setTargetAtTime(0, t + 0.05, 0.018);
+    src.connect(bp).connect(lp).connect(eg).connect(g.buses.fx);
+    src.start(t, rng.next() * 6);
+    src.stop(t + 0.2);
+    this.autoDisconnect(src, bp, lp, eg);
+  }
+
+  /**
+   * Distant low rumble of heavy seas from `bearing` (world azimuth atan2(dx, dz) from the camera):
+   * a slow ~7 s swell of low noise, strength 0..1. For a rogue group forming up-sea.
+   */
+  seaRumble(bearing: number, strength = 1): void {
+    const g = this.g;
+    if (!g) return;
+    const ctx = g.ctx;
+    const rng = this.rng;
+    const st = clamp(strength || 0, 0, 1.2);
+    if (st <= 0) return;
+    const t = ctx.currentTime + 0.02;
+    const end = t + 9;
+    const pan = this.makePanner(Number.isFinite(bearing) ? bearing : this.lookAz, 0.5, end);
+    pan.connect(g.buses.sea);
+    const src = ctx.createBufferSource();
+    src.buffer = g.brown;
+    src.loop = true; // random start offset: loop so the envelope, not the buffer, ends it
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.Q.value = 0.6;
+    lp.frequency.setValueAtTime(110, t);
+    lp.frequency.linearRampToValueAtTime(190, t + 3);
+    lp.frequency.setTargetAtTime(100, t + 3.5, 1.5);
+    const eg = ctx.createGain();
+    eg.gain.setValueAtTime(0, t);
+    eg.gain.linearRampToValueAtTime(K.seaRumble * st, t + 2.8);
+    eg.gain.setTargetAtTime(0, t + 3.2, 1.4);
+    src.connect(lp).connect(eg).connect(pan);
+    src.start(t, rng.next() * 10);
+    src.stop(end);
+    this.autoDisconnect(src, lp, eg, pan);
   }
 
   /**

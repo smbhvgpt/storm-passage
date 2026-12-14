@@ -25,6 +25,15 @@ import { Touch } from './ui/Touch';
 import { EncounterDirector } from './encounters/EncounterDirector';
 import { Landmarks } from './world/Landmarks';
 import { GpuTimer } from './render/GpuTimer';
+import { LANDMARKS } from './world/layout';
+import { currentStormNumber, makeRng } from './game/seed';
+import { bearingDeg, bearingDiff, headingToBearingDeg } from './game/nav';
+import { Passage, planPassage, type Difficulty, type Outcome } from './game/Passage';
+import { PassageUi } from './ui/PassageUi';
+import { Compass, type CompassMarker } from './ui/Compass';
+import { Chart } from './ui/Chart';
+import { Radio, radioPhrase } from './ui/Radio';
+import { ChartButton, StartCard } from './ui/StartCard';
 import {
   PerfWatch, QUALITY, QUALITY_NAMES, QualityPicker, loadQuality, probeDevice, recommendQuality, saveQuality, showToast,
   type QualityLevel,
@@ -110,8 +119,13 @@ const boat = new BoatModel();
 scene.add(boat.group);
 boat.setEnvMap(env.target.texture, 1);
 const physics = new BoatPhysics(boat, cpu, new THREE.Vector3(0, 0, 0));
-const startYaw = Math.atan2(-WIND_DIR.x, -WIND_DIR.z) + 0.75; // quartering into the sea
-physics.reset(new THREE.Vector3(0, 0, 0), startYaw);
+// Today's storm: the same orders, start heading and encounter rhythm for every player of the day.
+const storm = currentStormNumber();
+const plan = planPassage(storm);
+// The title card previews the passage start (plan.start, pointing plan.startYaw); taking the helm
+// for today's passage puts the boat back there exactly (placeAtStart).
+const startYaw = plan.startYaw;
+physics.reset(new THREE.Vector3(plan.start.x, 0, plan.start.z), startYaw);
 // Open under way at half-ahead cruise (~18 kn) rather than accelerating from rest.
 physics.velocity.set(Math.sin(startYaw), 0, Math.cos(startYaw)).multiplyScalar(9);
 const spray = new Spray(renderer, sim);
@@ -127,7 +141,10 @@ boat.group.traverse((o) => {
   const l = o as THREE.Light & { shadow?: THREE.LightShadow };
   if (l.isLight && l.castShadow && l.shadow) shadowLights.push(l as THREE.Light & { shadow: THREE.LightShadow });
 });
-const encounters = new EncounterDirector(scene, { ocean: cpu, spray, boatLength: boat.dims.length, boatBeam: boat.dims.beam });
+const encounters = new EncounterDirector(scene, {
+  ocean: cpu, spray, boatLength: boat.dims.length, boatBeam: boat.dims.beam, seed: plan.seed, landmarks: LANDMARKS,
+});
+encounters.hold = true; // clocks start when the helm is taken
 const halos = new LampHalos(scene, boat);
 // Fixed open-world landmarks: lighthouses, a wreck, a platform, sea stacks (beams/glare on FX_LAYER).
 const landmarks = new Landmarks(scene, { sim, ocean: cpu, spray, envMap: env.target.texture });
@@ -160,6 +177,146 @@ const hud = new Hud();
 window.addEventListener('keydown', () => {
   if (controls.started) void audio.start();
 });
+
+// --- Passage: orders on the start card, compass ribbon, chart, radio, end card ---
+const startCard = new StartCard(controls.startInner, plan, controls.startInner.querySelector('.keys'));
+let difficulty: Difficulty = startCard.difficulty;
+startCard.onDifficulty = (d) => {
+  difficulty = d;
+};
+const pui = new PassageUi();
+const compass = new Compass();
+compass.setVisible(false);
+const chart = new Chart();
+const stormDate = new Date(2026, 11, 13 + storm).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+chart.setTitle(`Storm Passage #${storm} · ${stormDate}`);
+chart.setPlan(plan);
+const chartBtn = new ChartButton(() => {
+  if (!pui.endOpen) chart.toggle();
+});
+chart.onToggle = (open) => {
+  chartBtn.setOpen(open);
+  // The gear menu and the chart button share the top-left corner: opening the chart closes the menu.
+  if (open) document.querySelector('.settings.open')?.classList.remove('open');
+};
+const radio = new Radio({ onSay: () => audio.radioSquelch() });
+let phraseRng = makeRng(plan.seed ^ 0x9e37);
+/** The current run (null until the helm is taken). Free sail is a Passage in 'free' mode: no ending. */
+let passage: Passage | null = null;
+/** Seconds until the Coastguard's opening call (daily passage), < 0 = none pending. */
+let welcomeIn = -1;
+const shareUrl = (): string => `${location.origin}${location.pathname}?storm=${storm}`;
+controls.onKey = (k) => {
+  if (k === 'm' && !pui.endOpen) chart.toggle();
+};
+
+/** Boat back at the plan start, under way at cruise, camera behind it (cut, not a swing). */
+function placeAtStart(): void {
+  physics.reset(teleTmp.set(plan.start.x, 0, plan.start.z), plan.startYaw);
+  physics.velocity.set(Math.sin(plan.startYaw), 0, Math.cos(plan.startYaw)).multiplyScalar(9);
+  rig.yaw = plan.startYaw + Math.PI + 0.45;
+  rig.snap();
+}
+
+/** Start a run: today's passage from the plan start, or free sail from wherever the boat is. */
+function beginPassage(m: 'daily' | 'free'): void {
+  const p = new Passage(plan, m, difficulty);
+  p.onEnd = onPassageEnd;
+  passage = p;
+  pui.resetForNewPassage();
+  radio.clear();
+  if (m === 'daily') {
+    placeAtStart();
+    chart.clearTrack();
+    chart.setPlan(plan);
+    // Hard: a rogue / monster still out from the last run must not carry into the retry.
+    encounters.restart(plan.seed, true);
+    phraseRng = makeRng(plan.seed ^ 0x9e37);
+    welcomeIn = 6;
+  } else {
+    chart.setPlan(null);
+    const seed = (Math.random() * 0xffffffff) >>> 0 || 1;
+    encounters.restart(seed);
+    phraseRng = makeRng(seed ^ 0x9e37);
+    welcomeIn = -1;
+  }
+  encounters.setPassageProgress(m === 'daily' ? 0 : null);
+  p.start();
+}
+
+function onPassageEnd(p: Passage): void {
+  chart.close();
+  // The boat idles behind the card: lever to stop, helm keys and stick ignored.
+  controls.locked = true;
+  controls.clearKeys();
+  controls.helm.throttle = 0;
+  welcomeIn = -1;
+  const resume = (): void => {
+    controls.clearKeys();
+    controls.locked = false;
+    controls.helm.throttle = START_THROTTLE;
+  };
+  pui.showEnd(p, {
+    url: shareUrl(),
+    onFree: () => {
+      resume();
+      beginPassage('free'); // the boat stays where it is
+    },
+    onAgain: () => {
+      resume();
+      beginPassage('daily');
+    },
+  });
+}
+
+controls.onBegin = () => beginPassage(startCard.mode);
+
+encounters.onEvent = (e) => {
+  const line = radioPhrase(e, phraseRng);
+  if (line) radio.say(line.text, line.from);
+  if (e.x !== undefined && e.z !== undefined) {
+    const dx = e.x - camera.position.x;
+    const dz = e.z - camera.position.z;
+    const b = Math.atan2(dx, dz);
+    if ((e.kind === 'whale' || e.kind === 'breach') && e.phase === 'warn') audio.whaleBlow(b, Math.hypot(dx, dz));
+    if (e.kind === 'rogue' && e.phase === 'warn') audio.seaRumble(b, 0.8);
+  }
+  passage?.note(e);
+};
+// Any approach within the charting radius on this run counts on the end card (first or revisit).
+landmarks.discovery.onApproach = (i) => passage?.charted(landmarks.defs[i].id);
+
+// Compass ribbon markers: fixed objects, refreshed in place every frame (the compass copies them).
+const cmpMarkers: CompassMarker[] = [];
+const cmpDest: CompassMarker = { id: 'dest', kind: 'destination', bearing: 0, distance: 0, label: plan.destName };
+const cmpCourse: CompassMarker = { id: 'course', kind: 'course', bearing: plan.courseBearing };
+const cmpMarks: CompassMarker[] = LANDMARKS.map((l) => ({ id: `lm-${l.id}`, kind: 'landmark' as const, bearing: 0, label: l.name }));
+const cmpHazards: Record<string, CompassMarker> = {
+  rogue: { id: 'hz-rogue', kind: 'hazard', bearing: 0, label: 'heavy seas' },
+  monster: { id: 'hz-monster', kind: 'hazard', bearing: 0, label: 'big sea' },
+};
+let compassOn = false;
+let radioOn = true;
+
+// Nightfall: as the passage clock runs out the light eases down by at most 25% and cools a little
+// (comfort: never dark). Lerps from the 17:00 values; exposure is untouched.
+const dayZenith = lighting.skyZenith.value.clone();
+const dayHorizon = lighting.skyHorizon.value.clone();
+const dayFog = lighting.fogColor.value.clone();
+const daySun = lighting.sunColor.value.clone();
+const dayHemi = hemi.intensity;
+const duskTint = new THREE.Color();
+let dusk = 0;
+let duskShown = 0;
+function applyDusk(k: number): void {
+  const dim = 1 - 0.25 * k;
+  duskTint.setRGB((1 - 0.07 * k) * dim, (1 - 0.02 * k) * dim, (1 + 0.03 * k) * dim);
+  lighting.skyZenith.value.copy(dayZenith).multiply(duskTint);
+  lighting.skyHorizon.value.copy(dayHorizon).multiply(duskTint);
+  lighting.fogColor.value.copy(dayFog).multiply(duskTint);
+  lighting.sunColor.value.copy(daySun).multiply(duskTint);
+  hemi.intensity = dayHemi * dim;
+}
 
 // Dynamic resolution: trade pixels for a steady frame rate.
 let resScale = 1;
@@ -352,6 +509,41 @@ const debug = {
     resScale = s;
     resize();
   },
+  // --- Passage (storm.passage, storm.plan, ...) ---
+  storm,
+  plan,
+  get passage() {
+    return passage;
+  },
+  get difficulty() {
+    return difficulty;
+  },
+  get dusk() {
+    return dusk;
+  },
+  chart,
+  compass,
+  radio,
+  pui,
+  startCard,
+  /** Start a run directly (as the start card would). */
+  beginPassage,
+  /** Force today's passage to end: 'arrived' (moves the boat 200 m off the destination), 'foundered', 'nightfall'. */
+  endPassage(o: Outcome = 'arrived') {
+    const p = passage;
+    if (!p || p.mode !== 'daily' || p.state !== 'underway') return false;
+    if (o === 'foundered') p.hull = 0;
+    else if (o === 'nightfall') p.elapsed = p.plan.timeLimit;
+    else debug.teleportNear(p.plan.destId, 200);
+    return true;
+  },
+  /** Place the boat `dist` m from a landmark by id (e.g. 'corran', 'mara'), facing it. */
+  teleportNear(id: string, dist = 400) {
+    const i = landmarks.defs.findIndex((d) => d.id === id);
+    if (i < 0) return false;
+    debug.world.teleportTo(i, dist);
+    return true;
+  },
 };
 (window as unknown as { storm: typeof debug }).storm = debug;
 applyQuality(qLevel);
@@ -473,7 +665,10 @@ function frame(now: number): void {
   cpu.update(t);
   sim.update(t, dt);
   // Rogue-wave parameters for time t must be set before physics, camera and the ocean mesh sample them.
-  encounters.update(dt, t, camera, physics.position, physics.velocity);
+  encounters.hold = !controls.started || pui.endOpen;
+  encounters.setPassageProgress(passage && passage.mode === 'daily' ? passage.progress : null);
+  // Heading from the previous frame's bow vector (fwd is refreshed after the physics step).
+  encounters.update(dt, t, camera, physics.position, physics.velocity, Math.atan2(fwd.x, fwd.z));
 
   // Boat
   if (dt > 0) {
@@ -511,6 +706,7 @@ function frame(now: number): void {
     // Raw slam strength (distance-attenuated): the rig only nods for blows above 0.6.
     rig.impulse(s.strength * Math.min(1, 37 / Math.max(d, 6)));
     audio.slam(Math.min(1.5, s.strength), Math.atan2(s.world.x - camera.position.x, s.world.z - camera.position.z));
+    passage?.addSlam(s.strength);
     // Spray reaches the lens when the camera is close and downwind of the impact.
     tmpV2.subVectors(camera.position, s.world);
     const downwind = tmpV2.dot(windDir3) / Math.max(tmpV2.length(), 1);
@@ -543,6 +739,7 @@ function frame(now: number): void {
     }
     spray.emit('green', best.world, physics.velocity, Math.min(2, 0.4 + total * 2));
     audio.greenWater(Math.min(1.5, total * 2));
+    passage?.addGreenWater(total);
     greenCooldown = 0.18;
   }
   // Bow wash where the flare meets the water: driven by how fast the flare plunges into the
@@ -580,6 +777,12 @@ function frame(now: number): void {
     audio.slam(Math.min(1.5, mi), Math.atan2(physics.position.x - camera.position.x, physics.position.z - camera.position.z));
     audio.greenWater(Math.min(1.5, mi));
     post.lens.addSplash(mi * 0.8);
+    if (passage) {
+      // bowOn: cosine between the bow and the way the wall comes from (head-on = 1). Measured against
+      // the wave's travel, not the hazard bearing (that is the group's middle, down-sea once past).
+      const bowOn = Math.cos((bearingDiff(encounters.monsterFrom, headingToBearingDeg(Math.atan2(fwd.x, fwd.z))) * Math.PI) / 180);
+      passage.addMonsterImpact(mi, physics.speed, bowOn);
+    }
   }
   hullSpray.update(dt);
   deckWater.update(dt, hullSpray.deckWater);
@@ -612,6 +815,8 @@ function frame(now: number): void {
   halos.update(rain.intensity);
   boat.glowSigma.value = halos.sigma * 0.45 * (0.4 + 0.6 * rain.intensity);
   landmarks.update(dt, t, camera, physics.position, rain.intensity, renderer.domElement.height);
+  // Passage clock and endings after charting (so a mark charted on arrival makes the end card).
+  passage?.update(dt, physics.position.x, physics.position.z, physics.speed);
   spray.update(dt, camera, boatInfo);
 
   // Render
@@ -671,6 +876,76 @@ function frame(now: number): void {
   hudState.throttle = input.throttle;
   hudState.rudder = input.rudder;
   hud.update(realDt, hudState);
+  updatePassageUi(realDt, hudState.heading);
+}
+
+/** Orders strip, compass ribbon, chart, radio, nightfall light (all self-throttled; no allocation). */
+function updatePassageUi(realDt: number, heading: number): void {
+  const p = passage;
+  const hudOn = settings.values.hud;
+  pui.update(realDt, p);
+  const endOpen = pui.endOpen;
+  const hdgDeg = headingToBearingDeg(heading);
+  const px = physics.position.x;
+  const pz = physics.position.z;
+
+  const cOn = hudOn && controls.started && !endOpen;
+  if (cOn !== compassOn) {
+    compassOn = cOn;
+    compass.setVisible(cOn);
+  }
+  if (cOn) {
+    cmpMarkers.length = 0;
+    if (p && p.mode === 'daily' && !p.ended) {
+      if (p.difficulty === 'pilot') {
+        cmpDest.bearing = p.bearingToDest;
+        cmpDest.distance = p.distanceToDest;
+        cmpMarkers.push(cmpDest);
+      } else cmpMarkers.push(cmpCourse);
+    }
+    // Charted marks: pilot and free sail only. A navigator on today's passage gets no live bearings
+    // (charted marks persist between visits: they would point at the destination and give a fix);
+    // they find themselves by the lights' flash patterns.
+    const navRun = !!p && p.mode === 'daily' && !p.ended && p.difficulty === 'navigator';
+    const charted = landmarks.discovery.charted;
+    for (let i = 0; i < LANDMARKS.length && !navRun; i++) {
+      const l = LANDMARKS[i];
+      if (!charted.has(l.id)) continue;
+      // Today's light is marked by the destination diamond (pilot), never twice.
+      if (p?.mode === 'daily' && l.id === plan.destId) continue;
+      cmpMarks[i].bearing = bearingDeg(l.x - px, l.z - pz);
+      cmpMarkers.push(cmpMarks[i]);
+    }
+    for (const h of encounters.hazards) {
+      const m = cmpHazards[h.kind];
+      if (!m) continue;
+      m.bearing = h.bearing;
+      cmpMarkers.push(m);
+    }
+    compass.update(realDt, hdgDeg, cmpMarkers);
+  }
+  chart.update(px, pz, hdgDeg, landmarks.discovery.charted, difficulty === 'pilot');
+
+  const rOn = hudOn && !chart.isOpen && !endOpen;
+  if (rOn !== radioOn) {
+    radioOn = rOn;
+    radio.setVisible(rOn);
+  }
+  if (welcomeIn > 0) {
+    welcomeIn -= realDt;
+    if (welcomeIn <= 0 && p && p.mode === 'daily' && p.state === 'underway') {
+      radio.say(`Storm Passage, Coastguard. Gale eight, rising nine. Make ${plan.destName} before dark.`, 'Coastguard');
+    }
+  }
+  radio.update(realDt);
+
+  // Nightfall light: eased (time constant ~2.5 s) so a restart brightens gently instead of cutting.
+  const target = p ? 1 - p.daylight : 0;
+  dusk += (target - dusk) * (1 - Math.exp(-realDt / 2.5));
+  if (Math.abs(dusk - duskShown) > 0.002 || (target === 0 && dusk < 0.002 && duskShown !== 0)) {
+    duskShown = dusk < 0.002 && target === 0 ? 0 : dusk;
+    applyDusk(duskShown);
+  }
 }
 performance.mark('storm-setup-done');
 requestAnimationFrame(frame);

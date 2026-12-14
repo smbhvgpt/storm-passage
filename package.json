@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 5318",
     "typecheck": "tsc --noEmit",
-    "test": "esbuild tests/ocean.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/ocean.test.mjs --log-level=warning && node node_modules/.cache/ocean.test.mjs"
+    "test": "esbuild tests/ocean.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/ocean.test.mjs --log-level=warning && node node_modules/.cache/ocean.test.mjs && esbuild tests/game.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/game.test.mjs --log-level=warning && node node_modules/.cache/game.test.mjs"
   },
   "dependencies": {
     "three": "0.172.0"

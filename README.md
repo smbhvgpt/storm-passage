@@ -31,6 +31,22 @@ npm run build      # produces dist/
 
 The image and sound are tuned for long sessions: ~5 pm light under heavy overcast, lightning as single soft flashes (no strobing; softer still if your system asks for reduced motion, or switch it off in the gear menu), light rain that stays off the lens, and a smooth wind-and-sea sound without sharp clicks or whistles.
 
+## The daily passage
+
+Every day brings a new storm, the same for every player: **Storm Passage #N** (#1 was 14 December 2026; `?storm=N` replays another). The start card shows today's orders: *make <lighthouse> before nightfall*, 3–6 km away. The boat starts pointing well off the course, so you have to find your way.
+
+- **Start today's passage** (or click anywhere on the card): the clock runs from 17:00 to nightfall at 18:45, about 7–15 minutes of play depending on the distance. The light eases a little toward dusk.
+- **Hull:** hard slams into the sea, green water on deck and the monster crest wear the hull down. Ordinary slams cost nothing; driving flat out into head seas can sink you. Ease the throttle into the seas.
+- **Endings:** you arrive within 260 m of the light, you are caught by nightfall, or you founder. The end card shows your time, the hull, the slams, what you met at sea and the marks you charted. **Copy result** gives a short, Wordle-style text to share. Your best result per storm and your streak of arrivals are kept in the browser.
+- **Free sail:** no orders and no clock, with the same sea, compass and chart. Choose it on the start card or on the end card, where it keeps the boat where it is.
+- **Pilot / Navigator** (toggle on the start card): *Pilot* is the default. The compass shows the live bearing and distance to the light, and the chart marks your position and track. *Navigator* shows only the plotted course from the start. The chart has no "you are here", so you fix your position by identifying lighthouses by their flash patterns (the chart lists each light's characteristic).
+
+**Compass ribbon** (top centre): your heading, the destination (or the course in Navigator), the bearings of the marks you have charted, and warning triangles for approaching heavy seas.
+
+**Chart** (M, or the map button under the gear): a paper chart of the approaches with every light, the pencilled course, and, in Pilot, your position and track.
+
+**Radio:** a quiet VHF line at the lower left. The Coastguard calls at the start and warns of heavy sets and exceptional seas before they arrive. Whales announce themselves with a blow a few seconds before they surface, and the first one is guaranteed ahead of the bow in the first minute or so. The rhythm of encounters is seeded by the day's storm.
+
 ## Controls
 
 | Input | Action |
@@ -43,12 +59,13 @@ The image and sound are tuned for long sessions: ~5 pm light under heavy overcas
 | R | Reset the camera behind the boat |
 | Wheel / pinch | Zoom |
 | Touch (phones, iPad) | Left stick: throttle and wheel · drag: look · pinch: zoom |
+| M | Chart (Esc closes it) |
+| H | Instruments (HUD, compass, orders, radio) |
 | Gear (top left) | Sound, lightning flashes (photosensitivity), encounters, instruments |
-| M / H | Sound · instruments |
 
-Rare encounters (toggle in settings): whales surfacing and breaching near the boat, bioluminescent jellyfish and glowing plankton in the wake, and occasional rogue waves (12–16 m) that the boat has to ride.
+Encounters (toggle in settings): whales surfacing and breaching near the boat, bioluminescent jellyfish and glowing plankton in the wake, and occasional rogue waves (12–16 m) that the boat has to ride.
 
-**Monster waves:** every 8–12 minutes (first one 4–6 minutes in) a 30–37 m wall builds on the horizon about 1.5 km off, takes about 90 s to arrive, and lifts the boat over its crest. The camera widens to frame it.
+**Monster waves:** on a passage, at most once, in deep water between halfway and four-fifths of the way. In free sail the first comes 5–7 minutes in, then one every 10–14 minutes. A 30–37 m wall builds on the horizon about 1.5 km off, takes about 90 s to arrive, and lifts the boat over its crest. The camera widens to frame it.
 
 **Open world:** the sea has fixed landmarks 1.5–6 km from the start: six lighthouses, each with its own tower and light pattern (Skerrow, Duncarrow, Varra Ness, Black Sgeir, Corran Spit, Kilbrannan), plus the Old Mara sea stacks and arch, the wreck of the Hesper, and the abandoned Brenna Alpha gas platform. Their lights show from several kilometres away. Coming within 450 m charts the landmark (remembered between visits).
 
@@ -70,7 +87,7 @@ The original design brief targeted WebGPU. This build uses **WebGL 2** through t
 | Camera & post | A game chase camera: the boat is always centred, the view follows your steering (not the waves), stays above the crests and never shakes except a small nod on big slams. Clean image built for long play: no film grain, no strobing, a mild vignette, steady exposure, soft storm haze, edge smoothing (FXAA). Ultra adds a light motion blur and depth of field. |
 | Audio | Web Audio synthesis: wind and rigging, rain, sea, diesel, hull slams, green water, and thunder delayed by the strike distance (343 m/s). |
 
-Tests for the ocean maths (FFT, spectrum, crest sharpening, CPU twin):
+Tests for the ocean maths (FFT, spectrum, crest sharpening, CPU twin) and the passage logic (orders, clock, damage, endings, share text, saved results):
 
 ```bash
 npm test

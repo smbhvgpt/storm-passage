@@ -275,6 +275,7 @@ export class Whale {
   private blowLeft = 0;
   private blowPos = new THREE.Vector3();
   private blowTall = false;
+  private blowGain = 1;
   private splashes: Splash[] = [];
   private tmp = new THREE.Vector3();
   private tmp2 = new THREE.Vector3();
@@ -616,6 +617,19 @@ export class Whale {
   private startBlow(): void {
     this.blowLeft = 0.9;
     this.blowTall = this.species === 'fin';
+    this.blowGain = 1;
+  }
+
+  /**
+   * A blow at a world point with no body in view (a whale just under the surface exhaling): the
+   * warning spout the director sends up a few seconds before the whale itself surfaces there.
+   * `gain` scales the puff density (a distant blow reads better a little denser).
+   */
+  spout(pos: THREE.Vector3, tall = false, gain = 1): void {
+    this.blowPos.copy(pos);
+    this.blowTall = tall;
+    this.blowGain = gain;
+    this.blowLeft = 0.9;
   }
 
   private updatePuffs(dt: number): void {
@@ -637,7 +651,7 @@ export class Whale {
         pf.age = 0;
         pf.life = 2.2 + this.random() * 2.2;
         pf.size = 0.25 + this.random() * 0.25;
-        pf.dens = 0.12 + this.random() * 0.12;
+        pf.dens = (0.12 + this.random() * 0.12) * this.blowGain;
         pf.rot = this.random() * 6.283;
         pf.seed = this.random();
       }

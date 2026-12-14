@@ -5,7 +5,7 @@ interface AudioLike {
   setMuted(m: boolean): void;
 }
 
-/** What Controls needs from the settings menu (so M / H stay in sync with it). */
+/** What Controls needs from the settings menu (so H stays in sync with it). */
 export interface SettingsLike {
   toggle(key: 'sound' | 'hud'): void;
 }
@@ -51,12 +51,27 @@ export class Controls {
    * to hold the start; call `begin()` again (inside a user gesture, so sound is allowed) when ready, after clearing or satisfying the gate.
    */
   gate: (() => boolean) | null = null;
+  /** Called once, when the helm is actually taken (after any gate), inside the user gesture. */
+  onBegin: (() => void) | null = null;
+  /** Extra key presses (lower-case names as in onPress, e.g. 'm') once the helm is taken. */
+  onKey: ((k: string) => void) | null = null;
+  /**
+   * While true the helm ignores keys and the stick (end card up): the wheel eases amidships and
+   * the lever stays where it was put.
+   */
+  locked = false;
   readonly isTouch: boolean;
+  /** Forget held keys (call when the helm locks or unlocks, so no key-up is needed to release one). */
+  clearKeys(): void {
+    this.keys.clear();
+  }
   private keys = new Set<string>();
-  private muted = false;
   private detent = 0;
   private lastT = -1;
-  private overlay: HTMLDivElement;
+  /** The start card (fixed, full-screen). */
+  readonly overlay: HTMLDivElement;
+  /** The start card's content column (title, orders, choices, keys). */
+  readonly startInner: HTMLDivElement;
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -70,10 +85,10 @@ export class Controls {
     this.overlay.innerHTML = `
       <div class="start-inner">
         <div class="title">STORM PASSAGE</div>
-        <div class="sub">${this.isTouch ? 'Tap' : 'Click'} to take the helm</div>
-        <div class="keys keys-desk">W / S&nbsp; throttle &nbsp;·&nbsp; A / D&nbsp; wheel &nbsp;·&nbsp; X&nbsp; stop &nbsp;·&nbsp; left-drag&nbsp; orbit &nbsp;·&nbsp; wheel&nbsp; zoom &nbsp;·&nbsp; R&nbsp; reset view &nbsp;·&nbsp; M&nbsp; sound &nbsp;·&nbsp; H&nbsp; hud</div>
+        <div class="keys keys-desk">W / S&nbsp; throttle &nbsp;·&nbsp; A / D&nbsp; wheel &nbsp;·&nbsp; X&nbsp; stop &nbsp;·&nbsp; left-drag&nbsp; orbit &nbsp;·&nbsp; wheel&nbsp; zoom &nbsp;·&nbsp; R&nbsp; reset view &nbsp;·&nbsp; M&nbsp; chart &nbsp;·&nbsp; H&nbsp; hud</div>
         <div class="keys keys-touch">left stick&nbsp; throttle &amp; wheel &nbsp;·&nbsp; drag&nbsp; look &nbsp;·&nbsp; pinch&nbsp; zoom</div>
       </div>`;
+    this.startInner = this.overlay.querySelector('.start-inner') as HTMLDivElement;
     document.body.appendChild(this.overlay);
     this.overlay.addEventListener('click', () => this.begin());
     // A press that travelled more than 4 px is an orbit drag, not a click.
@@ -125,32 +140,32 @@ export class Controls {
 
   /** Hide the start card and take the helm (also called by Touch on the first tap). */
   begin(): void {
-    if (!this.started && this.gate?.()) return;
+    if (this.started) {
+      void this.audio.start();
+      return;
+    }
+    if (this.gate?.()) return;
     this.started = true;
     this.overlay.classList.add('hidden');
     document.body.classList.add('at-helm');
     void this.audio.start();
+    this.onBegin?.();
   }
 
   private onPress(k: string): void {
     // Enter on the title card takes the helm too (keyboard-only start).
     if (!this.started && (k === 'enter' || k === 'numpadenter')) this.begin();
+    if (this.started && this.onKey) this.onKey(k);
+    if (k === 'h') {
+      if (this.settings) this.settings.toggle('hud');
+      else document.body.classList.toggle('nohud');
+    }
+    if (this.locked) return;
     if (k === 'w' || k === 'arrowup') this.nudge(THROTTLE_NUDGE);
     if (k === 's' || k === 'arrowdown') this.nudge(-THROTTLE_NUDGE);
     if (k === 'x') {
       this.helm.throttle = 0;
       this.detent = 0;
-    }
-    if (k === 'm') {
-      if (this.settings) this.settings.toggle('sound');
-      else {
-        this.muted = !this.muted;
-        this.audio.setMuted(this.muted);
-      }
-    }
-    if (k === 'h') {
-      if (this.settings) this.settings.toggle('hud');
-      else document.body.classList.toggle('nohud');
     }
   }
 
@@ -172,6 +187,7 @@ export class Controls {
     const s = this.keys.has('s') || this.keys.has('arrowdown');
     let rate = (w ? 1 : 0) - (s ? 1 : 0);
     if (rate === 0) rate = this.touchThrottle;
+    if (this.locked) rate = 0;
     if (this.detent > 0) {
       this.detent -= dt;
       if (Math.abs(this.helm.throttle) < 1e-6) rate = 0;
@@ -183,6 +199,7 @@ export class Controls {
     const d = this.keys.has('d') || this.keys.has('arrowright');
     let want = (a ? 1 : 0) - (d ? 1 : 0);
     if (want === 0) want = this.touchRudder;
+    if (this.locked) want = 0;
     const r = this.helm.rudder;
     const maxStep = (Math.abs(want) < Math.abs(r) || want * r < 0 ? RUDDER_RETURN : RUDDER_RATE) * dt;
     this.helm.rudder = r + Math.max(-maxStep, Math.min(maxStep, want - r));
