@@ -9,11 +9,11 @@ export const QUALITY_HINTS = ['smoothest', 'balanced', 'sharp', 'cinematic'] as 
 
 export interface QualityPreset {
   name: (typeof QUALITY_NAMES)[number];
-  /** Render pixel budget (drawing-buffer pixels before dynamic resolution). */
+  /** Canvas pixel budget (the scene is drawn at this size, or smaller by the governor's scale). */
   pixelBudget: number;
   /** devicePixelRatio cap. */
   dprCap: number;
-  /** Dynamic resolution floor (fraction of the budgeted size). */
+  /** Smallest render scale the frame governor may go down to (fraction of the canvas size). */
   resFloor: number;
   /** MSAA samples of the HDR scene target (0 = off). */
   msaa: number;
@@ -38,20 +38,19 @@ export interface QualityPreset {
   /** Rain drop count multiplier. */
   rain: number;
   // Lighting
-  /** Sky cubemap face size and refresh interval (frames; every 3rd frame during a flash). */
+  /** Sky cubemap face size and refresh interval (ms; a flash has its own, see EnvCapture). */
   envSize: number;
-  envEvery: number;
-  /** Boat lamp shadow map size and refresh interval (frames; the light rides with its casters). */
+  envMs: number;
+  /** Boat lamp shadow map size (drawn once: the lamps ride with their casters). */
   shadowSize: number;
-  shadowEvery: number;
 }
 
 /**
  * Index = QualityLevel. Comfort first on every level: no ghosts or starburst anywhere; motion blur
  * and depth of field only on Ultra (Post.ts caps them at half a frame / 0.02 screen and 4 px CoC);
  * structured murk at half strength at most. Anti-aliasing is the cheap post edge AA (Post.fxaa) on
- * all levels; MSAA (measured as very expensive here) only on Ultra. Dynamic resolution floors are
- * 0.75 (Low 0.7) so the image never turns visibly soft.
+ * all levels; MSAA (measured as very expensive here) only on Ultra. The render scale never goes
+ * below 0.75 (Low 0.7), so the image never turns visibly soft.
  */
 export const QUALITY: readonly QualityPreset[] = [
   {
@@ -59,28 +58,28 @@ export const QUALITY: readonly QualityPreset[] = [
     motionBlur: false, dof: false, fogStructure: 0, flashCurtains: false, ghosts: false, starburst: false,
     fftSize: 128, oceanPatch: 16, waveShadow: false,
     spray: 0.45, rain: 0.4,
-    envSize: 64, envEvery: 4, shadowSize: 512, shadowEvery: 4,
+    envSize: 64, envMs: 66, shadowSize: 512,
   },
   {
     name: 'Medium', pixelBudget: 1.1e6, dprCap: 1.5, resFloor: 0.75, msaa: 0,
     motionBlur: false, dof: false, fogStructure: 0.4, flashCurtains: true, ghosts: false, starburst: false,
     fftSize: 256, oceanPatch: 24, waveShadow: true,
     spray: 0.7, rain: 0.6,
-    envSize: 128, envEvery: 3, shadowSize: 512, shadowEvery: 3,
+    envSize: 128, envMs: 50, shadowSize: 512,
   },
   {
     name: 'High', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.75, msaa: 0,
     motionBlur: false, dof: false, fogStructure: 0.5, flashCurtains: true, ghosts: false, starburst: false,
     fftSize: 256, oceanPatch: 32, waveShadow: true,
     spray: 1, rain: 0.8,
-    envSize: 128, envEvery: 2, shadowSize: 1024, shadowEvery: 2,
+    envSize: 128, envMs: 33, shadowSize: 1024,
   },
   {
     name: 'Ultra', pixelBudget: 2.1e6, dprCap: 2, resFloor: 0.75, msaa: 4,
     motionBlur: true, dof: true, fogStructure: 0.5, flashCurtains: true, ghosts: false, starburst: false,
     fftSize: 256, oceanPatch: 32, waveShadow: true,
     spray: 1, rain: 1,
-    envSize: 128, envEvery: 1, shadowSize: 1024, shadowEvery: 1,
+    envSize: 128, envMs: 33, shadowSize: 1024,
   },
 ];
 
@@ -104,6 +103,51 @@ export function loadQuality(): QualityLevel | null {
 export function saveQuality(l: QualityLevel): void {
   try {
     localStorage.setItem(STORE, String(l));
+  } catch {
+    /* private mode */
+  }
+}
+
+// Render scale the governor settled on, per level and orientation, so the next visit starts there and
+// the picture does not change size again a few seconds into every session. Kept for a week: the scale
+// never goes up by itself, and a slow day must not leave a level softer for good.
+const SCALE_STORE = 'storm-passage.scale.v1';
+const SCALE_DAYS = 7;
+type Scales = Record<string, { s: number; at: number }>;
+const scaleKey = (l: QualityLevel, portrait: boolean): string => `${l}${portrait ? 'p' : 'l'}`;
+
+function loadScales(): Scales {
+  try {
+    return (JSON.parse(localStorage.getItem(SCALE_STORE) ?? '{}') as Scales | null) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** Scale to start a level with (1 when nothing recent is stored). */
+export function loadScale(l: QualityLevel, portrait: boolean): number {
+  const e = loadScales()[scaleKey(l, portrait)];
+  if (!e || !(e.s > 0 && e.s <= 1) || !(Date.now() - e.at < SCALE_DAYS * 864e5)) return 1;
+  return e.s;
+}
+
+export function saveScale(l: QualityLevel, portrait: boolean, s: number): void {
+  try {
+    const all = loadScales();
+    all[scaleKey(l, portrait)] = { s, at: Date.now() };
+    localStorage.setItem(SCALE_STORE, JSON.stringify(all));
+  } catch {
+    /* private mode */
+  }
+}
+
+/** Forgets a level's scales: picking the level by hand starts it at full size again. */
+export function forgetScale(l: QualityLevel): void {
+  try {
+    const all = loadScales();
+    delete all[scaleKey(l, false)];
+    delete all[scaleKey(l, true)];
+    localStorage.setItem(SCALE_STORE, JSON.stringify(all));
   } catch {
     /* private mode */
   }
@@ -162,11 +206,15 @@ export function recommendQuality(d: DeviceInfo): QualityLevel {
     // Phones and small screens: Low. Tablets: Medium when they look recent, else Low.
     if (d.screenMin < 600 && !tabletUA) return 0;
     if (/Mali-[GT]?[0-7]\d\b|Adreno \(TM\) [3-5]\d\d|PowerVR/i.test(g)) return 0;
-    if ((d.cores > 0 && d.cores <= 4) || (d.memory > 0 && d.memory <= 3)) return 0;
+    // (iPads report few cores whatever their GPU: the rule is for other tablets.)
+    const iPad = iPadOS || /iPad/i.test(ua);
+    if ((!iPad && d.cores > 0 && d.cores <= 4) || (d.memory > 0 && d.memory <= 3)) return 0;
     return 1;
   }
   // Desktop / laptop by GPU family.
-  if (/Apple M\d|Apple GPU/i.test(g)) return 2; // Apple silicon Macs (Safari masks it as 'Apple GPU')
+  // Apple silicon Macs. Safari masks every one of them as 'Apple GPU', so go by the slowest: an M1 or
+  // M2 holds an even 60 at Medium rather than at High.
+  if (/Apple M\d|Apple GPU/i.test(g)) return 1;
   if (/NVIDIA|GeForce|Quadro|RTX|GTX/i.test(g)) {
     if (/\bMX\s?\d|GT \d{3}\b|GTX (6|7|9)\d0\b|NVS|Quadro (K|P)\d{3}\b/i.test(g)) return 1;
     if (/GTX 10[56]0|GTX 16[56]0\b(?! Ti)/i.test(g)) return 2;
@@ -386,20 +434,29 @@ export class QualityPicker {
 let toastEl: HTMLDivElement | null = null;
 let toastTimer = 0;
 export function showToast(text: string, action: string, onAction: () => void, ttl = 14): void {
-  dismissToast();
-  const t = el('div', 'qtoast');
-  t.setAttribute('role', 'status');
-  const msg = el('span', 'qtoast-msg', text);
   const yes = el('button', 'qtoast-yes', action);
   yes.type = 'button';
-  const no = el('button', 'qtoast-no', 'Keep');
-  no.type = 'button';
   yes.addEventListener('click', () => {
     dismissToast();
     onAction();
   });
+  toast(text, 'Keep', yes, ttl);
+}
+
+/** The same toast with nothing to decide. */
+export function showNote(text: string, ttl = 14): void {
+  toast(text, 'OK', null, ttl);
+}
+
+function toast(text: string, close: string, yes: HTMLButtonElement | null, ttl: number): void {
+  dismissToast();
+  const t = el('div', 'qtoast');
+  t.setAttribute('role', 'status');
+  const msg = el('span', 'qtoast-msg', text);
+  const no = el('button', 'qtoast-no', close);
+  no.type = 'button';
   no.addEventListener('click', () => dismissToast());
-  t.append(msg, yes, no);
+  t.append(msg, ...(yes ? [yes] : []), no);
   swallowInput(t);
   document.body.appendChild(t);
   toastEl = t;
@@ -417,31 +474,21 @@ export function dismissToast(): void {
 }
 
 /**
- * Watches the frame rate and offers one level down when the game stays below `minFps` for
- * `seconds` even with the resolution at its floor. Never changes anything by itself; offers each
- * level at most once per session. Call `sample` once per second.
+ * Offers one level down when the frame governor has been late for `seconds` with its rate and scale
+ * already at their lowest. Never changes anything by itself; offers each level at most once per
+ * session. Call `sample` once per second.
  */
 export class PerfWatch {
-  minFps = 24;
-  seconds = 8;
-  private slow = 0;
+  seconds = 10;
   private readonly offered = new Set<number>();
 
-  /** Returns true when the toast should be offered now (and records the offer). */
-  sample(fps: number, level: QualityLevel, resAtFloor: boolean, active: boolean): boolean {
-    if (!active || level === 0 || this.offered.has(level)) {
-      this.slow = 0;
-      return false;
-    }
-    this.slow = fps < this.minFps && resAtFloor ? this.slow + 1 : 0;
-    if (this.slow < this.seconds) return false;
-    this.slow = 0;
+  /**
+   * @param stuck FrameGovernor.stuckSeconds (0 while the device itself limits the page).
+   * Returns true when the toast should be offered now (and records the offer).
+   */
+  sample(stuck: number, level: QualityLevel, active: boolean): boolean {
+    if (!active || level === 0 || stuck < this.seconds || this.offered.has(level)) return false;
     this.offered.add(level);
     return true;
-  }
-
-  /** Forget the slow streak (after a level change the numbers start over). */
-  reset(): void {
-    this.slow = 0;
   }
 }

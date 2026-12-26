@@ -61,7 +61,7 @@ Every day brings a new storm, the same for every player: **Storm Passage #N** (#
 | Touch (phones, iPad) | Left stick: throttle and wheel · drag: look · pinch: zoom |
 | M | Chart (Esc closes it) |
 | H | Instruments (HUD, compass, orders, radio) |
-| Gear (top left) | Sound, lightning flashes (photosensitivity), encounters, instruments |
+| Gear (top left) | Graphics, sound, lightning flashes (photosensitivity), encounters, instruments, frame rate, speed test |
 
 Encounters (toggle in settings): whales surfacing and breaching near the boat, bioluminescent jellyfish and glowing plankton in the wake, and occasional rogue waves (12–16 m) that the boat has to ride.
 
@@ -69,7 +69,11 @@ Encounters (toggle in settings): whales surfacing and breaching near the boat, b
 
 **Open world:** the sea has fixed landmarks 1.5–6 km from the start: six lighthouses, each with its own tower and light pattern (Skerrow, Duncarrow, Varra Ness, Black Sgeir, Corran Spit, Kilbrannan), plus the Old Mara sea stacks and arch, the wreck of the Hesper, and the abandoned Brenna Alpha gas platform. Their lights show from several kilometres away. Coming within 450 m charts the landmark (remembered between visits).
 
-**Graphics:** on first play a picker offers Low / Medium / High / Ultra, with a recommendation for the device. Change it later in the gear menu. That menu also has a frame-rate readout. If the game stays slow, it offers to step down one level. Ultra adds 4x anti-aliasing, which is costly; High and below are much faster.
+**Graphics:** on first play a picker offers Low / Medium / High / Ultra, with a recommendation for the device. Change it later in the gear menu. That menu also has a frame-rate readout. Ultra adds 4x anti-aliasing, which is costly; High and below are much faster.
+
+**Frame rate:** the game draws at an even 60, 40 (120 Hz screens) or 30 frames per second, never in between, because an even rate looks smoother than a higher uneven one. If a device cannot hold 60, it first renders slightly smaller (never below 75% of the level's size, 70% on Low), then drops to the next even rate. The size never goes back up during play, so the sharpness does not breathe. If even that is too slow for 10 seconds, it offers to step down one level. If the device itself limits the page to 30 (Low Power Mode, heat), it says so once and changes nothing.
+
+**Speed test:** open the game with `?perf=1`, or press *Run speed test* in the gear menu. It takes about a minute and a half and prints a short text to copy. It sends nothing anywhere. Run it once with the device cool and once after ten minutes of play.
 
 Heading into the sea at speed makes the bow slam and take green water; running across or with it rolls the boat hard.
 
@@ -87,10 +91,12 @@ The original design brief targeted WebGPU. This build uses **WebGL 2** through t
 | Camera & post | A game chase camera: the boat is always centred, the view follows your steering (not the waves), stays above the crests and never shakes except a small nod on big slams. Clean image built for long play: no film grain, no strobing, a mild vignette, steady exposure, soft storm haze, edge smoothing (FXAA). Ultra adds a light motion blur and depth of field. |
 | Audio | Web Audio synthesis: wind and rigging, rain, sea, diesel, hull slams, green water, and thunder delayed by the strike distance (343 m/s). |
 
-Tests for the ocean maths (FFT, spectrum, crest sharpening, CPU twin) and the passage logic (orders, clock, damage, endings, share text, saved results):
+Tests for the ocean maths (FFT, spectrum, crest sharpening, CPU twin), the passage logic (orders, clock, damage, endings, share text, saved results) and the frame governor (made-up screens and GPUs):
 
 ```bash
 npm test
 ```
+
+For image comparisons, `?fixed=1` stops the clock: `storm.step(n)` in the console runs and draws n frames of 1/60 s, `storm.view('close')` or `storm.path(t)` hold the camera, `storm.effect('halos', false)` switches a part off.
 
 `docs/ARCHITECTURE.md` describes the module boundaries.

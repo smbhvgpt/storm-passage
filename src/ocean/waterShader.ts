@@ -10,6 +10,22 @@ float mtfOf(vec4 g, float h) {
 }
 `;
 
+// The four fixed directions of the low-sky ring (0-45 deg) that lights the water and the foam.
+const RING_GLSL = /* glsl */ `
+vec3 ringDir(int k) {
+  float ak = float(k) * 1.5708 + 0.3927;
+  return vec3(cos(ak) * 0.94, 0.34, sin(ak) * 0.94);
+}
+`;
+
+// Compile-time switches (set through OceanMesh.setDefines):
+//   WAVE_SHADOW    the waves shadow the boat's lamps (heightfield marches); off on Low.
+//   WATER_DEBUG    the debugMode views. This build also runs the foam terms and the lifted lamp
+//                  marches where their weight is zero (FULL), so the views stay complete.
+//   WHITECAP_SKIP  no whitecap lookups on calm water. NOT exact: drops faint flecks on ~2% of it.
+//   ENV_RING_VS    the low-sky ring is read per vertex (flat varyings) instead of per pixel. Same
+//                  picture; trades four tiny cube reads per pixel for 48 bytes per vertex.
+
 export const WATER_VS = /* glsl */ `
 in vec4 inst; // node x, z, size, level
 uniform sampler2D disp0;
@@ -32,6 +48,11 @@ out vec2 vRest;
 out float vDist;
 out float vHeight;
 out float vH0;
+#ifdef ENV_RING_VS
+uniform samplerCube envMap;
+flat out vec3 vRing[4];
+${RING_GLSL}
+#endif
 
 float lodFor(float cell, float texel) { return max(log2(max(cell / texel, 1e-4)), 0.0); }
 float hashV(vec2 p) {
@@ -98,6 +119,10 @@ void main() {
   vRest = wp;
   vDist = length(world - cameraPosition);
   vHeight = D.y;
+#ifdef ENV_RING_VS
+  float ringMip = log2(float(textureSize(envMap, 0).x)) - 1.0;
+  for (int k = 0; k < 4; k++) vRing[k] = textureLod(envMap, ringDir(k), ringMip - 1.0).rgb;
+#endif
   gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.0);
 }
 `;
@@ -118,8 +143,9 @@ uniform vec2 wakeCenter;
 uniform float wakeSize;
 uniform vec3 boatPos;
 uniform vec3 boatFwd;
+#ifdef WATER_DEBUG
 uniform int debugMode;
-uniform float waveShadow;
+#endif
 uniform float spumeHaze;
 uniform float rainAmt;
 // Navigation lamps (world): position, colour x cd (irradiance at 1 m), sector axis + cos half-angle.
@@ -131,7 +157,21 @@ in vec2 vRest;
 in float vDist;
 in float vHeight;
 in float vH0;
+#ifdef ENV_RING_VS
+flat in vec3 vRing[4];
+#endif
 layout(location = 0) out vec4 outColor;
+#ifdef WAVE_SHADOW
+const bool LAMP_SHADOW = true;
+#else
+const bool LAMP_SHADOW = false;
+#endif
+// Terms that end up multiplied by zero are skipped, except in the debug build, whose views show them.
+#ifdef WATER_DEBUG
+const bool FULL = true;
+#else
+const bool FULL = false;
+#endif
 ${GATE_GLSL}
 ${ROGUE_GLSL}
 float hashW(vec2 p) {
@@ -186,15 +226,17 @@ float waveH(vec2 xz) {
 }
 // Visibility of a lamp at lp from the sea surface at p: short heightfield march along the ray.
 // Samples bunch up near the surface point (t^2), where a grazing ray is blocked by the next crest.
-// The start height comes from the same smoothed field, so the march never shadows itself.
+// The start height h0 comes from the same smoothed field (surfH at p, read once and shared by all
+// the lamps), so the march never shadows itself.
 // lift raises the start point above the surface (spindrift blown off a crest sees the lamp over it).
 // Analytic packets near the shaded point as a plane: height gPk.x at rest gPkP, slope gPk.yz (they
 // are hundreds of metres long, so over a lamp's reach a plane is exact enough).
 vec3 gPk = vec3(0.0);
 vec2 gPkP = vec2(0.0);
 float pkH(vec2 xz) { return gPk.x + dot(gPk.yz, xz - gPkP); }
-float waveVis(vec3 p, vec3 lp, int n, float jit, float lift) {
-  vec3 a = vec3(p.x, waveH(p.xz) + pkH(p.xz) + lift, p.z);
+float surfH(vec2 xz) { return waveH(xz) + pkH(xz); }
+float waveVis(vec3 p, float h0, vec3 lp, int n, float jit, float lift) {
+  vec3 a = vec3(p.x, h0 + lift, p.z);
   float occ = -1.0;
   float inv = 1.0 / float(n + 1);
   for (int i = 1; i <= 12; i++) {
@@ -202,7 +244,8 @@ float waveVis(vec3 p, vec3 lp, int n, float jit, float lift) {
     float t = float(i) * inv;
     t *= t;
     vec3 q = mix(a, lp, t);
-    occ = max(occ, waveH(q.xz) + pkH(q.xz) - q.y);
+    occ = max(occ, surfH(q.xz) - q.y);
+    if (occ + jit >= 0.4) return 0.0; // fully shadowed already (the last line's upper edge)
   }
   // jit: sub-texel surface detail (fine chop, froth) the smoothed field cannot see; it tears the
   // terminator into flecks instead of a clean contour line.
@@ -233,6 +276,7 @@ float hullVis(vec3 a, vec3 b) {
   return 1.0;
 }
 ${MTF_GLSL}
+${RING_GLSL}
 void main() {
   vec2 uv0 = vRest / tileSize.x + halfTexel;
   vec2 uv1 = vRest / tileSize.y + halfTexel;
@@ -272,6 +316,7 @@ void main() {
   float lX2 = length(rX), lY2 = length(rY);
   float fp2 = max(max(lX2, lY2) / 8.0, min(lX2, lY2));
   float f2 = 1.0 - smoothstep(0.35, 1.0, fp2);
+  float fpA = length(dFdx(vWorld.xz)), fpB = length(dFdy(vWorld.xz)); // pixel footprint, for the glitter
   float mtf = clamp(mtfOf(g0, vH0), 0.4, 2.2);
   vec2 slope = g0.xy + (g1.xy * f1 + g2.xy * f2) * mtf;
   // Wake / hull interaction map: foam (r, g) and the height offset (b) whose slope tilts the normal.
@@ -301,7 +346,8 @@ void main() {
   // ---- Foam sources ----
   float p0 = texSmooth4(disp0, uv0).w;
   float p1 = texSmooth4(disp1, uv1).w;
-  float p2 = texture(disp2, uv2).w * f2;
+  vec4 d2 = texture(disp2, uv2);
+  float p2 = d2.w * f2;
   // Breaking: the cascade-0 Jacobian has 2.4 m texels, so its iso-contours are straight-sided
   // polygons. Read it C1-smoothed and domain-warped below the texel scale, and a little upwind so
   // the whitewater band sits just down the forward face of the crest.
@@ -324,7 +370,6 @@ void main() {
   breaking *= smoothstep(GATE_LO, GATE_HI, seg0);
   float persist = 1.0 - exp(-(p0 * 0.8 + p1 * 0.35 + p2 * 0.15));
 
-  // Residual foam upwind feeds the wind streaks, so they trail downwind from where waves broke.
   vec2 wp = vec2(dot(vRest, wd), dot(vRest, wdP));
   // Along the crest a spilling break is never one continuous stroke: it comes and goes in 5-15 m
   // dashes (the crest is locally steeper or flatter), which also breaks up the far-field lines.
@@ -340,6 +385,7 @@ void main() {
     breaking = max(breaking, mCrest.y * smoothstep(0.15, 0.55, mTear + 0.35 * mCrest.y));
     persist = max(persist, mCrest.z * smoothstep(0.3, 0.7, mLace) * 0.9);
   }
+  // Residual foam upwind feeds the spume haze, so it trails downwind from where waves broke.
   float up = max(max(texture(disp0, (vRest - wd * 9.0) / tileSize.x + halfTexel).w * 0.8,
                      texture(disp0, (vRest - wd * 18.0) / tileSize.x + halfTexel).w * 0.6),
                  max(texture(disp0, (vRest - wd * 30.0) / tileSize.x + halfTexel).w * 0.4,
@@ -361,11 +407,10 @@ void main() {
   float fW = fwidth(fil);
   // Filament envelope; below the pixel scale it converges on its mean instead of aliasing.
   float filEnv = mix(smoothstep(0.58 - fW, 0.8 + fW, fil), 0.2, smoothstep(0.08, 0.3, fW));
-  // In Force 10 the whole sea is streaked; foam shed by breakers upwind thickens the lanes.
-  float streakFeed = smoothstep(0.05, 0.45, upP + 0.4 * persist + 0.55) * f1;
+  // In Force 10 the whole sea is streaked: nothing gates the lanes but the far fade (f1).
   // Stretched thin on the windward backs, a little broken on the forward faces.
-  float streakCore = band * filEnv * streakFeed * mix(1.0, 0.55, smoothstep(0.0, 0.25, lee));
-  float streakMask = band * smoothstep(0.42, 0.72, fil - 0.05) * streakFeed;
+  float streakCore = band * filEnv * f1 * mix(1.0, 0.55, smoothstep(0.0, 0.25, lee));
+  float streakMask = band * smoothstep(0.42, 0.72, fil - 0.05) * f1;
 
   // Fresh foam (active breaking, hull churn) is a thick opaque mat; residual foam (persist,
   // streaks, old wake) is a thinning lacework.
@@ -416,9 +461,6 @@ void main() {
   float ta = texture(foamTex, fp).r;
   float tb = texture(foamTex, mat2(0.825, 0.565, -0.565, 0.825) * fp * 2.71 + 0.31).r;
   float tc = texture(foamTex, fp * 3.1 + 0.71).a;
-  float taF0 = texture(foamTex, fpF).r;
-  float tcF0 = texture(foamTex, fpF * 3.1 + 0.71).a;
-  float taF = taF0, tcF = tcF0;
   float marble = texture(foamTex, wpd * vec2(0.011, 0.03) + warp * 0.9 + 0.57).g;
   float ftr = max(ta, 0.8 * tb);
   // Opaque mats with ragged edges that switch to black water within a pixel. The erosion band is
@@ -438,7 +480,7 @@ void main() {
   // Unresolved filaments converge on their coverage: faint grey lanes down the wind in the far field.
   // Lanes fade in and out along the wind and across it, so the far field never shows regular ribbons.
   float laneVar = smoothstep(0.25, 0.75, vnoiseW(ws * vec2(0.006, 0.05) + 17.3));
-  streakLine = mix(streakLine, band * streakFeed * 0.26 * laneVar, smoothstep(0.08, 0.3, fW));
+  streakLine = mix(streakLine, band * f1 * 0.26 * laneVar, smoothstep(0.08, 0.3, fW));
   // Coverage grows with density but stays a sparse web: only the thickest old foam closes up.
   // Clustered by the large-scale marbling: patches of web with wide dark gaps between them, never
   // an even speckle over a whole wave face.
@@ -457,17 +499,29 @@ void main() {
   vec2 slideF = vec2(-FSC.x * 1.5 / 0.9, 0.0);
   vec2 fpFA = fpF + slideF * phA + fract(vec2(0.37, 0.61) * floor(tph)) * 4.0;
   vec2 fpFB = fpF + slideF * phB + fract(vec2(0.53, 0.29) * floor(tph + 0.5)) * 4.0 + 0.5;
-  float taA = textureGrad(foamTex, fpFA, dX, dY).r;
-  float tcA = textureGrad(foamTex, fpFA * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
-  float taB = textureGrad(foamTex, fpFB, dX, dY).r;
-  float tcB = textureGrad(foamTex, fpFB * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
+  float taA = 0.5, tcA = 0.5, taB = 0.5, tcB = 0.5;
+  bool wcOn = true;
+#ifdef WHITECAP_SKIP
+  // (The fwidth term keeps the neighbours of an active pixel active, for the fwidth(wb) below.)
+  float wcAct = breaking + solid;
+  wcOn = wcAct + fwidth(wcAct) > 0.0;
+#endif
+  if (wcOn) {
+    taA = textureGrad(foamTex, fpFA, dX, dY).r;
+    tcA = textureGrad(foamTex, fpFA * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
+    taB = textureGrad(foamTex, fpFB, dX, dY).r;
+    tcB = textureGrad(foamTex, fpFB * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
+  }
   float wbA = breaking * 0.95 + (tcA - 0.5) * 0.7 + (taA - 0.5) * 0.55;
   float wbB = breaking * 0.95 + (tcB - 0.5) * 0.7 + (taB - 0.5) * 0.55;
   float wb = mix(wbB, wbA, wA);
   float wB = max(clamp(fwidth(wb), 0.02, 0.12), 0.2 * unres);
   float whitecap = mix(smoothstep(0.5 - wB, 0.5 + wB, wbB), smoothstep(0.5 - wB, 0.5 + wB, wbA), wA);
-  taF = mix(taB, taA, wA);
-  tcF = mix(tcB, tcA, wA);
+#ifdef WHITECAP_SKIP
+  whitecap *= smoothstep(0.0, 0.05, wcAct); // no edge where the lookups stop
+#endif
+  float taF = mix(taB, taA, wA);
+  float tcF = mix(tcB, tcA, wA);
   float eF = 0.5 * taF + 0.3 * tcF + 0.2 * marble;
   float matte = max(solid, whitecap);
   bool useF = whitecap > solid;
@@ -485,17 +539,27 @@ void main() {
 
   // Froth relief: a normal from the foam height field (finite differences in foam-texture space,
   // explicit gradients so switching frames never breaks the mip choice). Fades with the mip.
-  vec2 fpS = useF ? fpF : fp;
-  float dE = 3.0 * halfTexel;
-  float h0 = 0.6 * (useF ? taF0 : ta) + 0.4 * (useF ? tcF0 : tc);
-  vec2 fx = fpS + vec2(dE, 0.0);
-  vec2 fz = fpS + vec2(0.0, dE);
-  float hX = 0.6 * textureGrad(foamTex, fx, dX, dY).r + 0.4 * textureGrad(foamTex, fx * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
-  float hZ = 0.6 * textureGrad(foamTex, fz, dX, dY).r + 0.4 * textureGrad(foamTex, fz * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
-  // d(height)/d(metre) in the wind frame (fp = wpd * FSC); ~6 cm of froth relief.
-  vec2 dh = vec2(hX - h0, hZ - h0) / dE * FSC * 0.06;
-  vec2 dhW = dh.x * wd + dh.y * wdP;
-  vec3 Nf = normalize(N - vec3(dhW.x, 0.0, dhW.y) * matte * 4.0);
+  // Only opaque foam has relief: elsewhere Nf is the water normal.
+  vec3 Nf = N;
+  if (matte > 0.0 || FULL) {
+    vec2 fpS = fp;
+    float ta0 = ta, tc0 = tc;
+    if (useF) {
+      fpS = fpF;
+      ta0 = textureGrad(foamTex, fpF, dX, dY).r;
+      tc0 = textureGrad(foamTex, fpF * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
+    }
+    float dE = 3.0 * halfTexel;
+    float h0 = 0.6 * ta0 + 0.4 * tc0;
+    vec2 fx = fpS + vec2(dE, 0.0);
+    vec2 fz = fpS + vec2(0.0, dE);
+    float hX = 0.6 * textureGrad(foamTex, fx, dX, dY).r + 0.4 * textureGrad(foamTex, fx * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
+    float hZ = 0.6 * textureGrad(foamTex, fz, dX, dY).r + 0.4 * textureGrad(foamTex, fz * 3.1 + 0.71, dX * 3.1, dY * 3.1).a;
+    // d(height)/d(metre) in the wind frame (fp = wpd * FSC); ~6 cm of froth relief.
+    vec2 dh = vec2(hX - h0, hZ - h0) / dE * FSC * 0.06;
+    vec2 dhW = dh.x * wd + dh.y * wdP;
+    Nf = normalize(N - vec3(dhW.x, 0.0, dhW.y) * matte * 4.0);
+  }
 
   // ---- Lights (with wave shadowing of the boat's lamps) ----
   vec3 Ll, Ls, Lf;
@@ -504,15 +568,16 @@ void main() {
   // Mast-top work flood: wide cone down and outboard, lights the sea 0-25 m around the hull.
   vec3 radF = floodLight(vWorld, Lf);
   float visL = 1.0, visS = 1.0, visF = 1.0;
-  bool doShadow = waveShadow > 0.5;
   bool hasL = radL.r + radL.g + radL.b > 2e-3;
   bool hasS = radS.r + radS.g + radS.b > 1e-3;
   bool hasF = radF.r + radF.g + radF.b > 2e-3;
   // Lamps ~6-9 m up in a 6 m sea: beyond the first crest the troughs and back faces are black.
-  float jit = (texture(foamTex, vRest * 0.21 + 0.43).r - 0.5) * 0.5 + texture(disp2, uv2).y * 0.6;
-  if (doShadow && hasL) visL = waveVis(vWorld, lanternPos, 7, jit * 0.5, 0.0);
-  if (doShadow && hasS) visS = waveVis(vWorld, spotPos, 10, jit, 0.0);
-  if (doShadow && hasF) visF = waveVis(vWorld, floodPos, 7, jit * 0.5, 0.0);
+  float jit = (texture(foamTex, vRest * 0.21 + 0.43).r - 0.5) * 0.5 + d2.y * 0.6;
+  bool haveH = LAMP_SHADOW && (hasL || hasS || hasF);
+  float hSurf = haveH ? surfH(vWorld.xz) : 0.0;
+  if (LAMP_SHADOW && hasL) visL = waveVis(vWorld, hSurf, lanternPos, 7, jit * 0.5, 0.0);
+  if (LAMP_SHADOW && hasS) visS = waveVis(vWorld, hSurf, spotPos, 10, jit, 0.0);
+  if (LAMP_SHADOW && hasF) visF = waveVis(vWorld, hSurf, floodPos, 7, jit * 0.5, 0.0);
   // Extinction along the light path by rain and the spume layer near the sea (same law as
   // applyFog): far crest hits in the beam are dimmed and drowned in the murk.
   float dSp = distance(spotPos, vWorld);
@@ -531,10 +596,14 @@ void main() {
   radF *= visF * extF;
   // Lamp visibility from ~1 m above the surface: the spray torn off a crest (and the thin lip of
   // the crest itself) sees a lamp over the crest that shadows the slope beneath it.
+  // Only crests use it: the haze rim starts at vHeight 0.3 (crestSp), the lit lip at hSea 0.5 (lipT).
+  // (hSea: height over the packets' own swell.)
+  float hSea = vHeight - rgD.y;
+  bool lifted = vHeight > 0.3 || hSea > 0.5 || FULL;
   float hvL = 0.0, hvS = 0.0, hvF = 0.0;
-  if (hasL) hvL = doShadow ? waveVis(vWorld, lanternPos, 5, 0.0, 1.0) : 1.0;
-  if (hasS) hvS = doShadow ? waveVis(vWorld, spotPos, 5, 0.0, 1.0) : 1.0;
-  if (hasF) hvF = doShadow ? waveVis(vWorld, floodPos, 5, 0.0, 1.0) : 1.0;
+  if (lifted && hasL) hvL = LAMP_SHADOW ? waveVis(vWorld, hSurf, lanternPos, 5, 0.0, 1.0) : 1.0;
+  if (lifted && hasS) hvS = LAMP_SHADOW ? waveVis(vWorld, hSurf, spotPos, 5, 0.0, 1.0) : 1.0;
+  if (lifted && hasF) hvF = LAMP_SHADOW ? waveVis(vWorld, hSurf, floodPos, 5, 0.0, 1.0) : 1.0;
 
   // ---- Roughness (LEAN): unresolved slope variance from the mip chain, plus the full variance
   // of cascades faded out of the normal, plus capillaries/rain below the smallest cascade. ----
@@ -573,9 +642,15 @@ void main() {
     eNavF += rad * nearN * (0.08 + 0.92 * saturate1(dot(Nf, Ln)));
     vec3 sN = ggxSpec(N, V, Ln, rough, rad, 0.02);
     // Beyond the first crests only the faces that see the lamp over the waves can glint.
-    if (doShadow && r2 > 900.0 && sN.r + sN.g + sN.b > 2e-4) sN *= waveVis(vWorld, navPos[i], 6, jit * 0.5, 0.0);
+    if (LAMP_SHADOW && r2 > 900.0 && sN.r + sN.g + sN.b > 2e-4) {
+      if (!haveH) {
+        hSurf = surfH(vWorld.xz);
+        haveH = true;
+      }
+      sN *= waveVis(vWorld, hSurf, navPos[i], 6, jit * 0.5, 0.0);
+    }
     sNav += sN;
-    sNavF += ggxSpec(Nf, V, Ln, 0.45, rad, 0.02) * nearN;
+    if (matte > 0.0) sNavF += ggxSpec(Nf, V, Ln, 0.45, rad, 0.02) * nearN; // only the froth's sheen uses it
   }
   float NdV = clamp(dot(N, V), 1e-3, 1.0); // >1 by rounding would make pow(1-NdV, 5) NaN
   float F = 0.02 + 0.98 * pow(1.0 - NdV, 5.0);
@@ -586,26 +661,30 @@ void main() {
   // contrast (hard per-pixel twinkle); now two fixed patterns cross-fade at 1 Hz with a gentler
   // pow-4. Where facets are unresolved it fades back to the smooth lobe.
   // (Lightning is not a point source here: the lit cloud deck is in the env map.)
-  float fpA = length(dFdx(vWorld.xz)), fpB = length(dFdy(vWorld.xz));
-  vec2 gq = vWorld.xz * 0.35 + slope * 1.7;
-  float gT = time * 1.0;
-  float gPh = mod(floor(gT), 64.0);
-  vec2 gO0 = fract(vec2(0.37, 0.61) * gPh) * 7.0;
-  // (mod: the 63 -> 0 wrap must land on the same offset the next second starts from, or the whole
-  // glitter pattern pops once every 64 s.)
-  vec2 gO1 = fract(vec2(0.37, 0.61) * mod(gPh + 1.0, 64.0)) * 7.0;
-  float gn0 = textureLod(foamTex, gq + gO0, 0.0).a;
-  float gn1 = textureLod(foamTex, gq + gO1, 0.0).a;
-  float gX = smoothstep(0.0, 1.0, fract(gT));
-  float sparkle = mix(gn0 * gn0 * gn0 * gn0, gn1 * gn1 * gn1 * gn1, gX) * 5.0;
-  // A pixel averages ~(footprint / facet area) independent glints, so the twinkle contrast falls as
-  // 1/sqrt(N) (facet cells ~7 cm: ~0.005 m^2): strong at the boat, a smooth lobe far away.
-  float sk = min(0.9, sqrt(0.005 / max(fpA * fpB, 1e-6)));
-  vec3 spec = (ggxSpec(N, V, Ll, rough, radL, 0.02) + ggxSpec(N, V, Ls, rough, radS, 0.02)
-             + ggxSpec(N, V, Lf, rough, radF, 0.02) + sNav) * mix(1.0, sparkle, sk);
-  // Comfort: soft-cap specular luminance at a few times display white (linear ~4), so a single
-  // sub-pixel facet can't spike to hundreds and flicker pixel by pixel as the waves move.
-  {
+  // (Runs only where some lamp light arrives: outside the cones and in full shadow it is all zero.)
+  vec3 spec = vec3(0.0);
+  if (radL.r + radL.g + radL.b > 0.0) spec += ggxSpec(N, V, Ll, rough, radL, 0.02);
+  if (radS.r + radS.g + radS.b > 0.0) spec += ggxSpec(N, V, Ls, rough, radS, 0.02);
+  if (radF.r + radF.g + radF.b > 0.0) spec += ggxSpec(N, V, Lf, rough, radF, 0.02);
+  spec += sNav;
+  if (spec.r + spec.g + spec.b > 0.0) {
+    vec2 gq = vWorld.xz * 0.35 + slope * 1.7;
+    float gT = time * 1.0;
+    float gPh = mod(floor(gT), 64.0);
+    vec2 gO0 = fract(vec2(0.37, 0.61) * gPh) * 7.0;
+    // (mod: the 63 -> 0 wrap must land on the same offset the next second starts from, or the whole
+    // glitter pattern pops once every 64 s.)
+    vec2 gO1 = fract(vec2(0.37, 0.61) * mod(gPh + 1.0, 64.0)) * 7.0;
+    float gn0 = textureLod(foamTex, gq + gO0, 0.0).a;
+    float gn1 = textureLod(foamTex, gq + gO1, 0.0).a;
+    float gX = smoothstep(0.0, 1.0, fract(gT));
+    float sparkle = mix(gn0 * gn0 * gn0 * gn0, gn1 * gn1 * gn1 * gn1, gX) * 5.0;
+    // A pixel averages ~(footprint / facet area) independent glints, so the twinkle contrast falls as
+    // 1/sqrt(N) (facet cells ~7 cm: ~0.005 m^2): strong at the boat, a smooth lobe far away.
+    float sk = min(0.9, sqrt(0.005 / max(fpA * fpB, 1e-6)));
+    spec *= mix(1.0, sparkle, sk);
+    // Comfort: soft-cap specular luminance at a few times display white (linear ~4), so a single
+    // sub-pixel facet can't spike to hundreds and flicker pixel by pixel as the waves move.
     const float SPEC_CAP = 4.0;
     float sl = dot(spec, vec3(0.2126, 0.7152, 0.0722));
     if (sl > 1e-5) spec *= SPEC_CAP * (1.0 - exp(-sl / SPEC_CAP)) / sl;
@@ -622,20 +701,21 @@ void main() {
   // weighted toward the way the facet leans, supplies that half.
   float envMip = log2(float(textureSize(envMap, 0).x)) - 1.0;
   vec3 eTop = textureLod(envMap, normalize(N * 0.5 + vec3(0.0, 0.85, 0.0)), envMip).rgb;
-  vec3 eTopF = textureLod(envMap, normalize(Nf * 0.5 + vec3(0.0, 0.85, 0.0)), envMip).rgb;
   vec3 eLow = vec3(0.0), eLowF = vec3(0.0);
   float wLow = 0.0, wLowF = 0.0;
   for (int k = 0; k < 4; k++) {
-    float ak = float(k) * 1.5708 + 0.3927;
-    vec3 dk = vec3(cos(ak) * 0.94, 0.34, sin(ak) * 0.94);
+    vec3 dk = ringDir(k);
+#ifdef ENV_RING_VS
+    vec3 ek = vRing[k];
+#else
     vec3 ek = textureLod(envMap, dk, envMip - 1.0).rgb;
+#endif
     float wk1 = saturate1(dot(N, dk)) + 0.15;
     float wk2 = saturate1(dot(Nf, dk)) + 0.15;
     eLow += ek * wk1; wLow += wk1;
     eLowF += ek * wk2; wLowF += wk2;
   }
   vec3 ambE = max(amb, 0.5 * eTop + 0.5 * eLow / wLow);
-  vec3 ambEf = max(amb, 0.5 * eTopF + 0.5 * eLowF / wLowF);
   // All lights are irradiance at normal incidence (same convention as three.js lights);
   // Lambert diffuse radiance = albedo * E * cos / PI.
   float NdLf = saturate1(dot(N, flashDir));
@@ -649,8 +729,7 @@ void main() {
   vec3 scatterAlbedo = vec3(0.005, 0.021, 0.021);
   vec3 body = scatterAlbedo * (ambE * 1.6 + eFlash + eLights);
   // Subsurface glow only through thin, compressed, high crests.
-  // (Height over the packets' own swell: a 30 m monster face is not a thin crest; only its lip is.)
-  float hSea = vHeight - rgD.y;
+  // (hSea, not vHeight: a 30 m monster face is not a thin crest; only its lip is.)
   float crest = smoothstep(1.0, 4.0, hSea) * smoothstep(0.98, 0.7, g0.z) * (0.4 + 0.6 * saturate1(1.0 - abs(slope.x + slope.y) * 0.3));
   crest = max(crest, 0.8 * mCrest.y);
   float back = pow(saturate1(dot(V, -flashDir) * 0.5 + 0.5), 3.0);
@@ -696,7 +775,9 @@ void main() {
   // plain water well below the brightness of foam lit by the same sky.)
   float Fenv = mix(F, min(0.02 * AB.x + AB.y, F), 1.0);
   vec3 col = body * (1.0 - F) + refl * Fenv + spec;
+#ifdef WATER_DEBUG
   vec3 dbgRefl = refl * Fenv, dbgBody = body * (1.0 - F), dbgSpec = spec;
+#endif
   // Bubble clouds under residual foam and hull churn scatter a faint aqua glow from below the
   // surface; the specular glints stay on top, so lit water near the boat stays black and glossy.
   // Freshly churned water along the hull and in the wash is milky with entrained air even where its
@@ -708,45 +789,58 @@ void main() {
   // Foam: opaque rough bubbles, lit through the froth relief normal. A little wrap for the lamps:
   // froth is a 3D clump field, so grazing lamp light (the searchlight ~6 deg above the sea) still
   // catches the sides of the bubbles instead of falling off as cos on a flat sheet.
-  float NfLf = saturate1(dot(Nf, flashDir));
-  float NfLl = saturate1(dot(Nf, Ll));
-  float NfLs = saturate1(dot(Nf, Ls));
-  float NfLfl = saturate1(dot(Nf, Lf));
-  // Ambient (sky) light on foam: just the cosine-weighted sky it sees, no boost. In a 6 m sea the
-  // neighbouring crests hide much of the bright low sky from foam in the troughs and on the faces;
-  // only the crests see the whole dome. (Lit by sky alone, foam must read as dull grey froth, not
-  // as an emissive white sprite.)
-  float skyVisF = mix(0.62, 1.0, smoothstep(-2.5, 2.5, vHeight));
-  vec3 foamLight = ambEf * skyVisF + flashColor * (0.15 + 0.85 * NfLf) / PI
-                 + radL * (0.2 + 0.8 * NfLl) / PI
-                 + radS * (0.2 + 0.8 * NfLs) / PI
-                 + radF * (0.2 + 0.8 * NfLfl) / PI
-                 + eNavF / PI;
-  // Neutral white froth (was tinted 0.97/0.99/1.0 blue) so crest foam reads white, not grey-blue.
-  vec3 foamCol = foamAlb * foamLight;
-  // Foam is wet: its water film mirrors the sky (blurred by the froth relief) with the same
-  // Fresnel rise toward grazing as the sea, so froth seen low reads as glossy, not as matte snow.
-  vec3 Rf = reflect(-V, Nf);
-  float NfV = max(dot(Nf, V), 1e-3);
-  // Foam is a volume scatterer: only the outer film mirrors, so it keeps its diffuse brightness
-  // at grazing angles instead of turning into a sky mirror.
-  float Ff = 0.04 + 0.10 * pow(1.0 - NfV, 5.0);
-  vec3 reflF = textureLod(envMap, normalize(vec3(Rf.x, max(Rf.y, 0.0) * 0.9 + 0.02, Rf.z)), 4.5).rgb;
-  reflF = mix(seaRefl, reflF, smoothstep(-0.02, 0.22, Rf.y));
-  foamCol = foamCol * (1.0 - Ff) + reflF * Ff;
-  col = mix(col, foamCol, foam);
-  // Wet sheen on fresh froth: small glints of the lamps and the flash.
-  col += foam * matte * 0.35 * (ggxSpec(Nf, V, Ll, 0.45, radL, 0.02)
-                               + ggxSpec(Nf, V, Ls, 0.45, radS, 0.02) + ggxSpec(Nf, V, Lf, 0.45, radF, 0.02) + sNavF
-                               + ggxSpec(Nf, V, flashDir, 0.45, flashColor, 0.02));
+  // (Bare water skips all of it: everything here is weighted by the foam cover.)
+  vec3 eTopF = vec3(0.0), ambEf = vec3(0.0), foamCol = vec3(0.0);
+  if (foam > 0.0 || FULL) {
+    eTopF = textureLod(envMap, normalize(Nf * 0.5 + vec3(0.0, 0.85, 0.0)), envMip).rgb;
+    ambEf = max(amb, 0.5 * eTopF + 0.5 * eLowF / wLowF);
+    float NfLf = saturate1(dot(Nf, flashDir));
+    float NfLl = saturate1(dot(Nf, Ll));
+    float NfLs = saturate1(dot(Nf, Ls));
+    float NfLfl = saturate1(dot(Nf, Lf));
+    // Ambient (sky) light on foam: just the cosine-weighted sky it sees, no boost. In a 6 m sea the
+    // neighbouring crests hide much of the bright low sky from foam in the troughs and on the faces;
+    // only the crests see the whole dome. (Lit by sky alone, foam must read as dull grey froth, not
+    // as an emissive white sprite.)
+    float skyVisF = mix(0.62, 1.0, smoothstep(-2.5, 2.5, vHeight));
+    vec3 foamLight = ambEf * skyVisF + flashColor * (0.15 + 0.85 * NfLf) / PI
+                   + radL * (0.2 + 0.8 * NfLl) / PI
+                   + radS * (0.2 + 0.8 * NfLs) / PI
+                   + radF * (0.2 + 0.8 * NfLfl) / PI
+                   + eNavF / PI;
+    // Neutral white froth (was tinted 0.97/0.99/1.0 blue) so crest foam reads white, not grey-blue.
+    foamCol = foamAlb * foamLight;
+    // Foam is wet: its water film mirrors the sky (blurred by the froth relief) with the same
+    // Fresnel rise toward grazing as the sea, so froth seen low reads as glossy, not as matte snow.
+    vec3 Rf = reflect(-V, Nf);
+    float NfV = max(dot(Nf, V), 1e-3);
+    // Foam is a volume scatterer: only the outer film mirrors, so it keeps its diffuse brightness
+    // at grazing angles instead of turning into a sky mirror.
+    float Ff = 0.04 + 0.10 * pow(1.0 - NfV, 5.0);
+    vec3 reflF = textureLod(envMap, normalize(vec3(Rf.x, max(Rf.y, 0.0) * 0.9 + 0.02, Rf.z)), 4.5).rgb;
+    reflF = mix(seaRefl, reflF, smoothstep(-0.02, 0.22, Rf.y));
+    foamCol = foamCol * (1.0 - Ff) + reflF * Ff;
+    col = mix(col, foamCol, foam);
+    // Wet sheen on fresh froth: small glints of the lamps and the flash.
+    if (matte > 0.0) {
+      col += foam * matte * 0.35 * (ggxSpec(Nf, V, Ll, 0.45, radL, 0.02)
+                                   + ggxSpec(Nf, V, Ls, 0.45, radS, 0.02) + ggxSpec(Nf, V, Lf, 0.45, radF, 0.02) + sNavF
+                                   + ggxSpec(Nf, V, flashDir, 0.45, flashColor, 0.02));
+    }
+  }
+
+  // Light the murk scatters toward the eye along this view ray (shared by the haze and the fog).
+  vec3 inScat = flashInscatter(-V);
 
   // ---- Spume haze: spindrift and blown spray in the lowest metre or two, carried in sheets and
   // streaks at near wind speed, thickest downwind of breaking crests. Integrated along the view
   // ray through an exponential layer (scale height HS above the local surface). Kept subtle: it
   // only lifts and softens the sea a little and drifts.
+#ifdef WATER_DEBUG
   vec3 dbgPreHaze = col;
+#endif
   float hazeA = 0.0;
-  vec3 dbgHaze = vec3(0.0);
+  vec3 hazeLamp = vec3(0.0);
   {
     const float HS = 1.6;
     // (Height above the water the camera rides, not above this point: a packet crest towering over
@@ -775,21 +869,25 @@ void main() {
     // Where the view ray grazes the crest (its silhouette) the slant path through the spray layer
     // is several times the vertical one: the glow gathers into a thin rim along the crest line.
     float crestSp = smoothstep(0.3, 2.5, vHeight) * clamp(0.08 / NdV, 0.4, 4.0);
-    vec3 hazeLamp = (radL0 * hvL * hgPhase(dot(-V, Ll)) + radS0 * hvS * hgPhase(dot(-V, Ls))
-                   + radF0 * hvF * hgPhase(dot(-V, Lf))) * crestSp;
-    vec3 hazeCol = fogColor * 1.1 + flashInscatter(-V) + hazeLamp * (1.0 / (4.0 * PI)) + eNav * (0.04 / PI);
+    if (crestSp > 0.0) {
+      hazeLamp = (radL0 * hvL * hgPhase(dot(-V, Ll)) + radS0 * hvS * hgPhase(dot(-V, Ls))
+                + radF0 * hvF * hgPhase(dot(-V, Lf))) * crestSp;
+    }
+    vec3 hazeCol = fogColor * 1.1 + inScat + hazeLamp * (1.0 / (4.0 * PI)) + eNav * (0.04 / PI);
     col = mix(col, hazeCol, hazeA);
-    dbgHaze = vec3(hazeA, hazeA * (hazeLamp.r + hazeLamp.g) / (4.0 * PI), max(max(hvL, hvS), hvF));
   }
   // Fog, applied once with its true fraction. Close in it is the per-pixel applyFog in-scatter;
   // far out the in-scatter converges on the sky's own horizon radiance in this azimuth (curtains
   // and veils included), so luminance falls monotonically from the near sea to the sky with no
   // darker band between them, and the sea melts into the murk instead of meeting it along a line.
+  // (applyFog's law from lighting.ts, written out so that one evaluation gives both its colour fcA
+  // and its fraction fogF: keep in sync.)
+#ifdef WATER_DEBUG
   vec3 dbgPreFog = col;
-  vec3 fog0 = applyFog(vec3(0.0), vWorld, cameraPosition);
-  float fogF = saturate1(1.0 - (applyFog(vec3(1.0), vWorld, cameraPosition).g - fog0.g));
-  vec3 hzEnv = textureLod(envMap, normalize(vec3(-V.x, 0.004, -V.z)), 2.0).rgb;
-  vec3 fcA = fog0 / max(fogF, 1e-4);
+#endif
+  vec3 fcA = fogColor + inScat;
+  float fogH = max(0.5 * (vWorld.y + cameraPosition.y), 0.0);
+  float fogF = 1.0 - exp(-length(vWorld - cameraPosition) * fogDensity * (1.0 + 2.5 * exp(-fogH / 6.0)));
   // A wall of water standing 20-35 m above the sea is seen over (not through) most of the rain and
   // spume murk lying on the water between it and the lens: its face takes ~70% less optical depth,
   // so the monster reads on the horizon as a dark ridge with a pale smoking lip from ~2 km.
@@ -797,7 +895,10 @@ void main() {
     float mVis = smoothstep(4.0, 16.0, mCrest.x) * smoothstep(2.0, 14.0, vH0);
     fogF = 1.0 - pow(max(1.0 - fogF, 1e-6), 1.0 - 0.7 * mVis);
   }
-  col = mix(col, mix(fcA, hzEnv, smoothstep(0.2, 0.6, fogF)), fogF);
+  float hzW = smoothstep(0.2, 0.6, fogF);
+  if (hzW > 0.0) fcA = mix(fcA, textureLod(envMap, normalize(vec3(-V.x, 0.004, -V.z)), 2.0).rgb, hzW);
+  col = mix(col, fcA, fogF);
+#ifdef WATER_DEBUG
   // Debug views: 1 normal, 2 foam/persist/breaking, 3 foam, 4 dens/lace/solid, 5 mtf/alpha/whitecap,
   // 6 foam/whitecap/dist, 7 persist/streaks/lace, 8 lamp wave-shadow (r lantern, g spot, b computed),
   // 9 froth normal, 10 lamp irradiance, 11 ungated wave visibility, 12 whitecap/cascade-0 foam/gate, 17 hull height +/-/wake foam, 13 reflection, 14 body,
@@ -829,14 +930,18 @@ void main() {
   if (debugMode == 19) col = ambEf;
   if (debugMode == 21) col = vec3(foamAlb, F, Fenv);
   if (debugMode == 23) col = vec3(dot(eTopF, vec3(0.2126, 0.7152, 0.0722)), dot(eLowF / wLowF, vec3(0.2126, 0.7152, 0.0722)), dot(textureLod(envMap, normalize(vec3(-V.x, 0.05, -V.z)), 3.0).rgb, vec3(0.2126, 0.7152, 0.0722)));
-  if (debugMode == 24) col = dbgHaze * vec3(1.0, 30.0, 0.0);
+  if (debugMode == 24) col = vec3(hazeA, hazeA * (hazeLamp.r + hazeLamp.g) / (4.0 * PI) * 30.0, 0.0);
   if (debugMode == 26) col = vec3(wk.r, wk.g, freshR);
   if (debugMode == 25) col = vec3(dot(radL + radS + radF, vec3(0.2126, 0.7152, 0.0722)), dot(eNav, vec3(0.2126, 0.7152, 0.0722)), foam) * vec3(0.01, 1.0, 1.0);
-  if (debugMode == 11) col = vec3(waveVis(vWorld, lanternPos, 7, 0.0, 0.0), waveVis(vWorld, spotPos, 10, 0.0, 0.0), waveVis(vWorld, floodPos, 7, 0.0, 0.0)) * 0.03;
+  if (debugMode == 11) {
+    float hD = surfH(vWorld.xz);
+    col = vec3(waveVis(vWorld, hD, lanternPos, 7, 0.0, 0.0), waveVis(vWorld, hD, spotPos, 10, 0.0, 0.0), waveVis(vWorld, hD, floodPos, 7, 0.0, 0.0)) * 0.03;
+  }
   if (debugMode == 30) col = vec3(occR, max(ry, 0.0), Fenv);
   if (debugMode == 28) col = dbgPreHaze;
   if (debugMode == 29) col = dbgPreFog;
   if (debugMode == 27) col = vec3(lipT, dot(radF, vec3(0.2126, 0.7152, 0.0722)) * 0.01, visF);
+#endif
   outColor = vec4(col, 1.0);
 }
 `;

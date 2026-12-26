@@ -449,7 +449,7 @@ export class Spray {
     u.disp1.value = c[1].disp;
     u.deriv0.value = c[0].deriv;
     u.deriv1.value = c[1].deriv;
-    u.dt.value = Math.min(dt, 1 / 20);
+    u.dt.value = Math.min(dt, 0.1); // same cap as BoatPhysics and Wake: spray never lags the boat
     u.simTime.value = this.time;
     u.frameIdx.value = this.frameIdx;
     u.resetAll.value = this.needsReset ? 1 : 0;

@@ -147,9 +147,19 @@ export class LensDrops {
     this.fsScene.add(this.fsMesh);
   }
 
+  /** For the shader warm-up: a dry lens draws nothing, so the first splash would compile them. */
+  get materials(): THREE.Material[] {
+    return [this.fieldMat, this.normalMat];
+  }
+
   /** Number of live drops (debug). */
   get count(): number {
     return this.n;
+  }
+
+  /** No water on the glass: `target` would be all zero, so neither drawing nor sampling it changes anything. */
+  get dry(): boolean {
+    return this.n === 0;
   }
 
   /** Full output resolution; the drop targets run at half resolution (max 720 rows). */
@@ -370,6 +380,7 @@ export class LensDrops {
     renderer.setClearColor(this.prevClear, prevAlpha);
 
     renderer.setRenderTarget(this.target);
+    renderer.clear(true, false, false); // overwritten in full: a clear spares tile GPUs reading it back
     renderer.render(this.fsScene, this.cam);
   }
 

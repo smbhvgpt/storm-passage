@@ -157,6 +157,8 @@ export class CameraRig {
   private headingS = NaN;
   private helmHold = 0;
   private recentring = false;
+  /** Current speed of the re-centring swing (rad/s). */
+  private recentreRate = 0;
   private turnRate = 0;
   private turnPan = 0;
   private turnPanVel = 0;
@@ -183,6 +185,11 @@ export class CameraRig {
   private monsterTilt = 0;
   private monsterFov = 0;
   private lastOrbit = -1e9;
+  /**
+   * Speed test and image comparisons: while set, the orbit is held at this pose (yaw in the world,
+   * rad) and input, turn follow and monster framing have no say. The lens still keeps clear of the sea.
+   */
+  held: { yaw: number; pitch: number; distance: number } | null = null;
 
   constructor(readonly camera: THREE.PerspectiveCamera, dom: HTMLElement) {
     camera.fov = fovForAspect(camera.aspect);
@@ -272,6 +279,13 @@ export class CameraRig {
     this.distanceGoal = DEFAULT_DISTANCE;
   }
 
+  /** Orbit pose set at once, goals included (a cut). */
+  setView(v: { yaw: number; pitch: number; distance: number }): void {
+    this.yaw = v.yaw;
+    this.pitch = this.pitchGoal = v.pitch;
+    this.distance = this.distanceGoal = v.distance;
+  }
+
   /** Re-centre on the boat at the next update (after a teleport): no spring travel, no lead. */
   snap(): void {
     this.initialised = false;
@@ -279,6 +293,7 @@ export class CameraRig {
     this.lastHeading = NaN;
     this.meanY = NaN;
     this.recentring = false;
+    this.recentreRate = 0;
     this.boatVel.set(0, 0, 0);
     this.leadVel.set(0, 0, 0);
   }
@@ -385,11 +400,14 @@ export class CameraRig {
         if (!idle) this.recentring = false;
         else if (Math.abs(rel) > THREE.MathUtils.degToRad(20)) this.recentring = true;
         else if (Math.abs(rel) < THREE.MathUtils.degToRad(3)) this.recentring = false;
-        if (this.recentring) {
-          const step = THREE.MathUtils.clamp(-rel * (1 - Math.exp(-dt * 0.3)), -0.25 * dt, 0.25 * dt);
-          this.yawCur += step;
-          this.yawGoal += step;
-        }
+        // The swing eases in and out (~0.7 s; ~0.15 s when the user takes over): switching it on at
+        // full rate was a visible jerk 3 s after every drag.
+        const want = this.recentring ? THREE.MathUtils.clamp(-rel * 0.3, -0.25, 0.25) : 0;
+        this.recentreRate += (want - this.recentreRate) * (1 - Math.exp(-dt * (idle ? 1.5 : 6)));
+        if (want === 0 && Math.abs(this.recentreRate) < 1e-4) this.recentreRate = 0;
+        const step = this.recentreRate * dt;
+        this.yawCur += step;
+        this.yawGoal += step;
       }
     }
 
@@ -437,6 +455,8 @@ export class CameraRig {
       this.yawCur -= k;
       this.yawGoal -= k;
     }
+
+    if (this.held) this.setView(this.held);
 
     // Camera-boat height: cap the orbit elevation by range (the goal too, so the mouse does not
     // wind up past the cap and then lag when moved back). Riding the monster's face the camera

@@ -26,7 +26,7 @@ export interface LandmarksOptions {
   sim: OceanSim;
   ocean: WorldOcean;
   spray?: WorldSpray | null;
-  /** The sky env cube the boat uses (so the landmarks pick up the same sky light). */
+  /** EnvCapture.reflectionTexture, as the boat uses (so the landmarks pick up the same sky light). */
   envMap?: THREE.Texture | null;
 }
 

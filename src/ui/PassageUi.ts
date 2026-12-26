@@ -37,8 +37,7 @@ body.nohud .pz-strip { display: none; }
   -webkit-user-select: text; user-select: text; }
 .pz-end.shown { opacity: 1; }
 .pz-card { box-sizing: border-box; width: min(400px, calc(100vw - 32px)); padding: 22px 22px 18px; display: grid; gap: 14px; border-radius: 8px;
-  background: rgba(8,11,14,0.74); border: 1px solid rgba(225,230,233,0.1);
-  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transform: translateY(6px); transition: transform 0.6s ease; }
+  background: rgba(8,11,14,0.9); border: 1px solid rgba(225,230,233,0.1); transform: translateY(6px); transition: transform 0.6s ease; }
 .pz-end.shown .pz-card { transform: none; }
 .pz-head { display: grid; gap: 6px; }
 .pz-title { font-size: 12px; letter-spacing: 0.42em; color: #f2f4f5; text-transform: uppercase; }

@@ -912,6 +912,8 @@ export class BoatModel {
   readonly navLights: THREE.Light[] = [];
   /** Light bounced back onto the transom and quarters by the flood-lit water astern. */
   readonly sternBounce: THREE.PointLight;
+  /** The lamps that cast shadows: the two flood heads and the deck lantern (see syncShadows). */
+  readonly shadowLamps: THREE.SpotLight[];
   private propSpeed = 0;
   /**
    * Scattering coefficient (1/m) of the rain and spray around the boat that the wet paint reflects
@@ -1518,7 +1520,10 @@ export class BoatModel {
       neck.position.y = -0.12;
       this.radar.add(bar, neck);
       this.radar.position.set(0, ROOF + 0.56, 1.85);
-      bar.castShadow = true;
+      // No shadow: it is the only moving caster, and without it the lamps' shadow maps are drawn once
+      // and stay valid (syncShadows). What is lost is its narrow shadow turning on the wheelhouse roof.
+      bar.castShadow = false;
+      bar.receiveShadow = true;
       this.group.add(this.radar);
     }
     // whip antennas (sway in update)
@@ -2207,6 +2212,8 @@ export class BoatModel {
       if ((c as THREE.Mesh).isMesh && (c as THREE.Mesh).material === searchLens) c.castShadow = false;
     });
 
+    this.shadowLamps = [...this.floodHeads, this.lantern];
+
     // ---------------- deck mask (stencil lid inside the bulwarks)
     {
       const pos: number[] = [];
@@ -2342,7 +2349,42 @@ export class BoatModel {
     };
   }
 
-  /** Reflections for the wet clearcoat (e.g. the EnvCapture cubemap). */
+  /** Shadow-map size of the lamps (quality). Changed maps are redrawn on the next frame. */
+  setShadowSize(size: number): void {
+    if (this.lantern.shadow.mapSize.x === size) return;
+    for (const l of this.shadowLamps) l.shadow.mapSize.set(size, size);
+    this.invalidateShadows();
+  }
+
+  /** Drops the shadow maps, so the next frame draws them again (new size, WebGL context restored). */
+  invalidateShadows(): void {
+    for (const l of this.shadowLamps) {
+      l.shadow.map?.dispose();
+      l.shadow.map = null;
+    }
+  }
+
+  /**
+   * Keeps the lamps' shadows right without redrawing them: call every frame once the boat's world
+   * matrices are final, before the main render (renderer.shadowMap.autoUpdate must be false).
+   *
+   * Lamps and casters are one rigid body, so a map drawn once stays valid as long as its camera is
+   * rigid too. three.js aims that camera with the world's up, which rolls it about the beam as the
+   * boat heels (a 15 deg roll twists a flood's view by 20-33 deg); given the boat's own up, only the
+   * matrix has to follow the boat. Asks for a redraw when a lit lamp has no map (start, new size,
+   * restored context, first switched on).
+   */
+  syncShadows(renderer: THREE.WebGLRenderer): void {
+    const up = this.tmpA.set(0, 1, 0).transformDirection(this.group.matrixWorld);
+    for (const l of this.shadowLamps) {
+      const sh = l.shadow;
+      sh.camera.up.copy(up);
+      sh.updateMatrices(l);
+      if (l.visible && !sh.map) renderer.shadowMap.needsUpdate = true; // cleared by the renderer once drawn
+    }
+  }
+
+  /** Reflections for the wet clearcoat: EnvCapture.reflectionTexture (already prefiltered). */
   setEnvMap(envMap: THREE.Texture | null, intensity = 1): void {
     for (const m of this.materials) {
       if ((m as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {

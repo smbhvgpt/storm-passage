@@ -8,13 +8,20 @@ in vec3 position;
 void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }
 `;
 
-const EVOLVE_FS = (N: number): string => /* glsl */ `
+// The cascades sit side by side in one atlas (cascades * N by N), so each step of the transform is one
+// draw for all of them. Intermediate values are half floats, scaled up by FFT_SCALE so that the small
+// coefficients keep their precision.
+const FFT_SCALE = 64;
+
+// The grid size is a uniform (gridN), so a resolution change never recompiles these. C = cascades.
+const EVOLVE_FS = (C: number): string => /* glsl */ `
 precision highp float;
 precision highp sampler2D;
 precision highp int;
 uniform sampler2D h0Tex;
+uniform int gridN;
 uniform float time;
-uniform float tileSize;
+uniform float tileSizes[${C}];
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 const float PI = 3.141592653589793;
@@ -22,12 +29,16 @@ vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y *
 vec2 mulI(vec2 a) { return vec2(-a.y, a.x); }
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  int n = ${N};
+  vec4 h0 = texelFetch(h0Tex, p, 0);
+  if (h0 == vec4(0.0)) { o0 = vec4(0.0); o1 = vec4(0.0); return; }
+  int n = gridN;
+  float tileSize = tileSizes[p.x / n];
+  p.x %= n;
   float sx = float(p.x < n / 2 ? p.x : p.x - n);
   float sz = float(p.y < n / 2 ? p.y : p.y - n);
   vec2 k = vec2(sx, sz) * (2.0 * PI / tileSize);
   float kl = length(k);
-  vec4 h0 = texelFetch(h0Tex, p, 0);
+  h0 *= ${FFT_SCALE}.0;
   float w = sqrt(${G.toFixed(4)} * kl);
   // e^{-iwt}: with the e^{+ik.x} synthesis this makes each wave travel along +k (with the wind).
   vec2 e = vec2(cos(w * time), -sin(w * time));
@@ -46,49 +57,64 @@ void main() {
 }
 `;
 
-const FFT_FS = (N: number): string => /* glsl */ `
+// One Stockham step for every cascade: radix 4 (two radix-2 steps in one pass), or radix 2 for the last
+// step when log2(N) is odd. rowBand: rows beyond +-rowBand hold no waves in that cascade (its spectrum
+// is band-limited), so the horizontal steps can skip them.
+const FFT_FS = (C: number): string => /* glsl */ `
 precision highp float;
 precision highp sampler2D;
 precision highp int;
 uniform sampler2D src0;
 uniform sampler2D src1;
+uniform int gridN;
 uniform int subSize;
+uniform int radix;
 uniform int horizontal;
+uniform int rowBand[${C}];
 layout(location = 0) out vec4 o0;
 layout(location = 1) out vec4 o1;
 const float PI = 3.141592653589793;
-vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+vec4 cmul2(vec2 w, vec4 b) { return vec4(w.x * b.x - w.y * b.y, w.x * b.y + w.y * b.x, w.x * b.z - w.y * b.w, w.x * b.w + w.y * b.z); }
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  int idx = horizontal == 1 ? p.x : p.y;
-  int half_ = subSize / 2;
-  int even = (idx / subSize) * half_ + (idx % half_);
-  int odd = even + ${N / 2};
-  ivec2 pe = horizontal == 1 ? ivec2(even, p.y) : ivec2(p.x, even);
-  ivec2 po = horizontal == 1 ? ivec2(odd, p.y) : ivec2(p.x, odd);
-  float a = 2.0 * PI * float(idx) / float(subSize);
-  vec2 tw = vec2(cos(a), sin(a));
-  vec4 e0 = texelFetch(src0, pe, 0);
-  vec4 d0 = texelFetch(src0, po, 0);
-  vec4 e1 = texelFetch(src1, pe, 0);
-  vec4 d1 = texelFetch(src1, po, 0);
-  o0 = vec4(e0.xy + cmul(tw, d0.xy), e0.zw + cmul(tw, d0.zw));
-  o1 = vec4(e1.xy + cmul(tw, d1.xy), e1.zw + cmul(tw, d1.zw));
+  int c = p.x / gridN;
+  int x0 = c * gridN;
+  if (horizontal == 1 && min(p.y, gridN - p.y) > rowBand[c]) { o0 = vec4(0.0); o1 = vec4(0.0); return; }
+  int idx = horizontal == 1 ? p.x - x0 : p.y;
+  int q = subSize / radix;
+  int base = (idx / subSize) * q + idx % q;
+  ivec2 b = horizontal == 1 ? ivec2(x0 + base, p.y) : ivec2(p.x, base);
+  ivec2 st = (horizontal == 1 ? ivec2(1, 0) : ivec2(0, 1)) * (gridN / radix);
+  float a = 2.0 * PI * float(idx % subSize) / float(subSize);
+  vec2 w1 = vec2(cos(a), sin(a));
+  o0 = texelFetch(src0, b, 0) + cmul2(w1, texelFetch(src0, b + st, 0));
+  o1 = texelFetch(src1, b, 0) + cmul2(w1, texelFetch(src1, b + st, 0));
+  if (radix == 4) {
+    vec2 w2 = vec2(w1.x * w1.x - w1.y * w1.y, 2.0 * w1.x * w1.y);
+    vec2 w3 = vec2(w2.x * w1.x - w2.y * w1.y, w2.x * w1.y + w2.y * w1.x);
+    o0 += cmul2(w2, texelFetch(src0, b + 2 * st, 0)) + cmul2(w3, texelFetch(src0, b + 3 * st, 0));
+    o1 += cmul2(w2, texelFetch(src1, b + 2 * st, 0)) + cmul2(w3, texelFetch(src1, b + 3 * st, 0));
+  }
 }
 `;
 
-const MERGE_FS = (N: number): string => /* glsl */ `
+const MERGE_FS = /* glsl */ `
 precision highp float;
 precision highp sampler2D;
+precision highp int;
 uniform sampler2D src0;
 uniform sampler2D src1;
 uniform sampler2D prevDisp;
+uniform int atlasX; // this cascade's first column in src0 / src1
+uniform int gridN;
+uniform int prevN; // grid size of prevDisp: differs from gridN only in the pass after a resolution change
 uniform float choppy;
 uniform float dt;
 uniform float foamThreshold;
 uniform float foamGain;
 uniform float foamDecay;
 uniform float tileSize;
+uniform float cellSize; // tileSize / gridN
 uniform float time;
 uniform vec2 windDir;
 uniform vec4 gateCellsU;
@@ -99,22 +125,26 @@ layout(location = 1) out vec4 o1;
 ${GATE_GLSL}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  vec4 a = texelFetch(src0, p, 0);
-  vec4 b = texelFetch(src1, p, 0);
+  vec4 a = texelFetch(src0, p + ivec2(atlasX, 0), 0) * ${1 / FFT_SCALE};
+  vec4 b = texelFetch(src1, p + ivec2(atlasX, 0), 0) * ${1 / FFT_SCALE};
   float Dx = a.x, Dz = a.y, Dy = a.z, dxdz = a.w;
   float dydx = b.x, dydz = b.y, dxdx = b.z, dzdz = b.w;
   float jxx = 1.0 + choppy * dxdx;
   float jzz = 1.0 + choppy * dzdz;
   float jxz = choppy * dxdz;
   float J = jxx * jzz - jxz * jxz;
-  float prev = texelFetch(prevDisp, p, 0).w;
+  // Texel i sits at rest position i * cellSize, so after a resolution change the old map is read
+  // there (bilinear, base level): the foam history carries over instead of restarting.
+  float prev = prevN == gridN
+    ? texelFetch(prevDisp, p, 0).w
+    : textureLod(prevDisp, vec2(p) / float(gridN) + 0.5 / float(prevN), 0.0).w;
   float foam = prev * exp(-foamDecay * dt);
   // Breaking (and so new foam) only inside the drifting whitecap patches: crests break in
   // segments for a few seconds, not along their whole length. The gate passes ~3/4 of the crest
   // length; 1.4 lifts total production a little (a Force 10 sea is heavily white-streaked).
   float segW = 1.0;
   if (segGain > 0.0) {
-    float segN = whitecapGate(vec2(p) * (tileSize / ${N}.0), tileSize, gateCellsU, gateCg, time);
+    float segN = whitecapGate(vec2(p) * cellSize, tileSize, gateCellsU, gateCg, time);
     segW = mix(1.0, 1.4 * smoothstep(GATE_LO, GATE_HI, segN), segGain);
   }
   foam += clamp(foamThreshold - J, 0.0, 1.0) * foamGain * dt * segW;
@@ -139,9 +169,10 @@ export interface CascadeGPU {
 
 interface CascadeState {
   spectrum: CascadeSpectrum;
-  h0: THREE.DataTexture;
   out: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   cur: number;
+  /** Map (and its grid size) from before a resolution change: the next step takes its foam from it. */
+  carry: { disp: THREE.Texture; n: number } | null;
 }
 
 export class OceanSim {
@@ -153,6 +184,8 @@ export class OceanSim {
   n: number;
   private log2n: number;
   private states: CascadeState[] = [];
+  /** Spectra of all cascades side by side (same layout as ping / pong). */
+  private h0!: THREE.DataTexture;
   private ping!: THREE.WebGLRenderTarget;
   private pong!: THREE.WebGLRenderTarget;
   private scene = new THREE.Scene();
@@ -164,6 +197,10 @@ export class OceanSim {
   /** Full-resolution spectra (as built); cropped when running at a lower resolution. */
   private readonly spectra: CascadeSpectrum[];
   private readonly specN: number;
+  /** Time of the last step (null before the first). */
+  private lastTime: number | null = null;
+  /** Steps of the start-up prewarm done so far (prewarmStep). */
+  private warmed = 0;
   /** Foam tuning per cascade: [threshold, gain, decay]. */
   /** Whitecap segmentation strength per cascade (0 = breaking along the whole crest). */
   segGain = [1.0, 0.5, 0.0];
@@ -193,18 +230,28 @@ export class OceanSim {
         depthTest: false,
         depthWrite: false,
       });
-    this.evolveMat = mat(EVOLVE_FS(this.n), { h0Tex: { value: null }, time: { value: 0 }, tileSize: { value: 1 } });
-    this.fftMat = mat(FFT_FS(this.n), { src0: { value: null }, src1: { value: null }, subSize: { value: 2 }, horizontal: { value: 1 } });
-    this.mergeMat = mat(MERGE_FS(this.n), {
+    const C = spectra.length;
+    this.evolveMat = mat(EVOLVE_FS(C), {
+      h0Tex: { value: null }, gridN: { value: this.n }, time: { value: 0 }, tileSizes: { value: spectra.map((sp) => sp.def.size) },
+    });
+    this.fftMat = mat(FFT_FS(C), {
+      src0: { value: null }, src1: { value: null }, gridN: { value: this.n }, subSize: { value: 4 }, radix: { value: 4 }, horizontal: { value: 1 },
+      rowBand: { value: spectra.map(() => this.n) },
+    });
+    this.mergeMat = mat(MERGE_FS, {
       src0: { value: null },
       src1: { value: null },
+      atlasX: { value: 0 },
       prevDisp: { value: null },
+      gridN: { value: this.n },
+      prevN: { value: this.n },
       choppy: { value: 1 },
       dt: { value: 0 },
       foamThreshold: { value: 0.5 },
       foamGain: { value: 1 },
       foamDecay: { value: 0.3 },
       tileSize: { value: 1 },
+      cellSize: { value: 1 },
       time: { value: 0 },
       windDir: { value: new THREE.Vector2(WIND_DIR.x, WIND_DIR.z) },
       gateCellsU: { value: new THREE.Vector4() },
@@ -228,8 +275,9 @@ export class OceanSim {
   /** (Re)creates the render targets and spectrum textures for the current `n`. */
   private build(): void {
     const N = this.n;
+    const C = this.spectra.length;
     const fftOpts = {
-      type: THREE.FloatType,
+      type: THREE.HalfFloatType,
       format: THREE.RGBAFormat,
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
@@ -238,8 +286,10 @@ export class OceanSim {
       generateMipmaps: false,
       count: 2,
     };
-    this.ping = new THREE.WebGLRenderTarget(N, N, fftOpts);
-    this.pong = new THREE.WebGLRenderTarget(N, N, fftOpts);
+    this.ping = new THREE.WebGLRenderTarget(C * N, N, fftOpts);
+    this.pong = new THREE.WebGLRenderTarget(C * N, N, fftOpts);
+    const atlas = new Float32Array(C * N * N * 4);
+    const rowBand = this.fftMat.uniforms.rowBand.value as number[];
     const outOpts = {
       type: THREE.HalfFloatType,
       format: THREE.RGBAFormat,
@@ -257,10 +307,12 @@ export class OceanSim {
     this.states = [];
     this.spectra.forEach((full, ci) => {
       const spectrum = N === this.specN ? full : cropSpectrum(full, N);
-      const h0 = new THREE.DataTexture(spectrum.data, N, N, THREE.RGBAFormat, THREE.FloatType);
-      h0.minFilter = THREE.NearestFilter;
-      h0.magFilter = THREE.NearestFilter;
-      h0.needsUpdate = true;
+      rowBand[ci] = 0;
+      for (let y = 0; y < N; y++) {
+        const row = spectrum.data.subarray(y * N * 4, (y + 1) * N * 4);
+        atlas.set(row, (y * C + ci) * N * 4);
+        if (row.some((v) => v !== 0)) rowBand[ci] = Math.max(rowBand[ci], Math.min(y, N - y));
+      }
       const a = new THREE.WebGLRenderTarget(N, N, outOpts);
       const b = new THREE.WebGLRenderTarget(N, N, outOpts);
       for (const rt of [a, b]) {
@@ -272,7 +324,7 @@ export class OceanSim {
           t.anisotropy = 8;
         }
       }
-      this.states.push({ spectrum, h0, out: [a, b], cur: 0 });
+      this.states.push({ spectrum, out: [a, b], cur: 0, carry: null });
       if (first) {
         this.cascades.push({ size: full.def.size, choppy: full.def.choppy, disp: a.textures[0], deriv: a.textures[1] });
       } else {
@@ -280,86 +332,130 @@ export class OceanSim {
         this.cascades[ci].deriv = a.textures[1];
       }
     });
+    this.h0 = new THREE.DataTexture(atlas, C * N, N, THREE.RGBAFormat, THREE.FloatType);
+    this.h0.minFilter = THREE.NearestFilter;
+    this.h0.magFilter = THREE.NearestFilter;
+    this.h0.needsUpdate = true;
   }
 
   /**
-   * Changes the FFT resolution live (quality setting). Rebuilds the targets and shaders; the
-   * persistent foam restarts, so call prewarm() afterwards. Returns false if nothing changed.
+   * Changes the FFT resolution live (quality setting). Rebuilds the targets and re-runs the last step
+   * at the new size with the foam read from the old maps, so the foam carries on, the maps are valid
+   * on return and no prewarm() is needed. Returns false if nothing changed.
    */
   setResolution(n: number): boolean {
     const N = this.clampN(n);
     if (N === this.n) return false;
-    for (const st of this.states) {
-      st.h0.dispose();
-      st.out[0].dispose();
-      st.out[1].dispose();
-    }
+    const old = this.states;
+    const oldN = this.n;
+    this.h0.dispose();
     this.ping.dispose();
     this.pong.dispose();
     this.n = N;
     this.log2n = Math.log2(N);
-    this.evolveMat.fragmentShader = EVOLVE_FS(N);
-    this.fftMat.fragmentShader = FFT_FS(N);
-    this.mergeMat.fragmentShader = MERGE_FS(N);
-    for (const m of [this.evolveMat, this.fftMat, this.mergeMat]) m.needsUpdate = true;
+    for (const m of [this.evolveMat, this.fftMat, this.mergeMat]) m.uniforms.gridN.value = N;
     this.build();
+    if (this.lastTime !== null) {
+      this.states.forEach((st, ci) => {
+        st.carry = { disp: old[ci].out[old[ci].cur].textures[0], n: oldN };
+      });
+      this.step(this.lastTime, 0, true);
+    }
+    for (const st of old) {
+      st.out[0].dispose();
+      st.out[1].dispose();
+    }
     return true;
   }
 
   /** Runs the simulation over the `steps * dt` seconds before `time` so foam history is mid-storm. */
   prewarm(time: number, steps = 60, dt = 0.25): void {
-    for (let i = 0; i < steps; i++) this.update(time - (steps - i) * dt, dt);
+    for (let i = 0; i < steps; i++) this.step(time - (steps - i) * dt, dt, i === steps - 1);
+  }
+
+  /**
+   * One step of the start-up prewarm (the same steps, in the same order, as prewarm(time)), so it can
+   * be spread over frames. Returns true once all are done; further calls do nothing. Each step leaves
+   * the maps at a past time, and only the last builds their mips: call it before the frame's update().
+   */
+  prewarmStep(time = 40, steps = 60, dt = 0.25): boolean {
+    if (this.warmed < steps) {
+      this.step(time - (steps - this.warmed) * dt, dt, this.warmed === steps - 1);
+      this.warmed++;
+    }
+    return this.warmed >= steps;
   }
 
   private pass(mat: THREE.RawShaderMaterial, target: THREE.WebGLRenderTarget): void {
     this.quad.material = mat;
     this.renderer.setRenderTarget(target);
+    this.renderer.clear(true, false, false); // overwritten completely: no load on tile-based GPUs
     this.renderer.render(this.scene, this.camera);
   }
 
   update(time: number, dt: number): void {
+    this.step(time, dt, true);
+  }
+
+  /** @param mips Rebuild the output mip chains (only drawing needs them; the next step reads the base level). */
+  private step(time: number, dt: number, mips: boolean): void {
+    this.lastTime = time;
     const r = this.renderer;
     const prevTarget = r.getRenderTarget();
     const prevAutoClear = r.autoClear;
     r.autoClear = false;
-    this.states.forEach((st, ci) => {
-      const ev = this.evolveMat.uniforms;
-      ev.h0Tex.value = st.h0;
-      ev.time.value = time;
-      ev.tileSize.value = st.spectrum.def.size;
-      this.pass(this.evolveMat, this.ping);
-      let src = this.ping;
-      let dst = this.pong;
-      for (let dir = 1; dir >= 0; dir--) {
-        for (let s = 1; s <= this.log2n; s++) {
-          const u = this.fftMat.uniforms;
-          u.src0.value = src.textures[0];
-          u.src1.value = src.textures[1];
-          u.subSize.value = 1 << s;
-          u.horizontal.value = dir;
-          this.pass(this.fftMat, dst);
-          const t = src;
-          src = dst;
-          dst = t;
-        }
+    const ev = this.evolveMat.uniforms;
+    ev.h0Tex.value = this.h0;
+    ev.time.value = time;
+    this.pass(this.evolveMat, this.ping);
+    let src = this.ping;
+    let dst = this.pong;
+    const u = this.fftMat.uniforms;
+    for (let dir = 1; dir >= 0; dir--) {
+      for (let s = 0; s < this.log2n; ) {
+        const bits = this.log2n - s >= 2 ? 2 : 1;
+        s += bits;
+        u.src0.value = src.textures[0];
+        u.src1.value = src.textures[1];
+        u.subSize.value = 1 << s;
+        u.radix.value = 1 << bits;
+        u.horizontal.value = dir;
+        this.pass(this.fftMat, dst);
+        const t = src;
+        src = dst;
+        dst = t;
       }
+    }
+    this.states.forEach((st, ci) => {
       const next = 1 - st.cur;
       const mu = this.mergeMat.uniforms;
       const fp = this.foamParams[ci] ?? this.foamParams[this.foamParams.length - 1];
       mu.src0.value = src.textures[0];
       mu.src1.value = src.textures[1];
-      mu.prevDisp.value = st.out[st.cur].textures[0];
+      mu.atlasX.value = ci * this.n;
+      mu.prevDisp.value = st.carry ? st.carry.disp : st.out[st.cur].textures[0];
+      mu.prevN.value = st.carry ? st.carry.n : this.n;
       mu.choppy.value = st.spectrum.def.choppy;
       mu.dt.value = dt;
       mu.foamThreshold.value = fp[0];
       mu.foamGain.value = fp[1];
       mu.foamDecay.value = fp[2];
       mu.tileSize.value = st.spectrum.def.size;
+      mu.cellSize.value = st.spectrum.def.size / this.n;
       mu.time.value = time;
       (mu.gateCellsU.value as THREE.Vector4).copy(this.gateCellsByCascade[ci]);
       mu.gateCg.value = GATE_CG[ci] ?? 0;
       mu.segGain.value = this.segGain[ci] ?? 0;
-      this.pass(this.mergeMat, st.out[next]);
+      const out = st.out[next];
+      if (!mips) {
+        // three.js allocates the mip chain when it first sets a target up: do that before switching
+        // mips off, or the texture would be incomplete and read as zero.
+        r.initRenderTarget(out);
+        for (const t of out.textures) t.generateMipmaps = false;
+      }
+      this.pass(this.mergeMat, out);
+      if (!mips) for (const t of out.textures) t.generateMipmaps = true;
+      st.carry = null;
       st.cur = next;
       this.cascades[ci].disp = st.out[next].textures[0];
       this.cascades[ci].deriv = st.out[next].textures[1];

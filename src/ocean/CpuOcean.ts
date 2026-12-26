@@ -37,6 +37,13 @@ export class CpuOcean {
   fieldTime = 0;
   /** Time the caller asked for (heights are extrapolated to it). */
   time = 0;
+  /**
+   * true: every update() solves here, at exactly the time asked for, and the worker rests. Slower, but
+   * the same steps give the same sea on every run (fixed-step image tests).
+   */
+  sync = false;
+  /** The result the worker still owes belongs to another time or mode: take its arrays, not its data. */
+  private skip = false;
 
   constructor(cascade: CascadeSpectrum, opts: { async?: boolean } = {}) {
     this.size = cascade.def.size;
@@ -52,6 +59,12 @@ export class CpuOcean {
         this.worker.postMessage({ type: 'init', init });
         this.worker.onmessage = (e: MessageEvent<{ time: number } & Fields>) => {
           const m = e.data;
+          if (this.skip) {
+            this.skip = false;
+            this.spare = { dx: m.dx, dz: m.dz, dy: m.dy, vy: m.vy };
+            this.busy = false;
+            return;
+          }
           this.spare = this.cur;
           this.cur = { dx: m.dx, dz: m.dz, dy: m.dy, vy: m.vy };
           this.fieldTime = m.time;
@@ -80,7 +93,19 @@ export class CpuOcean {
     return this.cur.vy;
   }
 
+  /** The clock was set (not run) to `time`: solve the field for it now, whatever the worker is doing. */
+  jump(time: number): void {
+    this.time = time;
+    this.solver.solve(time, this.cur.dx, this.cur.dz, this.cur.dy, this.cur.vy);
+    this.fieldTime = time;
+    this.skip = this.busy;
+  }
+
   update(time: number): void {
+    if (this.sync) {
+      this.jump(time);
+      return;
+    }
     const dt = time - this.time;
     if (dt > 0 && dt < 0.2) this.lastDt = this.lastDt * 0.8 + dt * 0.2;
     this.time = time;
@@ -105,8 +130,8 @@ export class CpuOcean {
   private wx = [0, 0, 0, 0];
   private wz = [0, 0, 0, 0];
 
-  /** Catmull–Rom sample of a field at undisplaced world position (x, z). */
-  private sample(field: Float32Array, x: number, z: number): number {
+  /** Catmull–Rom sample of one field at undisplaced world position (x, z) (tests; the game uses sample2). */
+  sample(field: Float32Array, x: number, z: number): number {
     const n = this.n;
     const fx = (x / this.size) * n;
     const fz = (z / this.size) * n;
@@ -129,13 +154,57 @@ export class CpuOcean {
     return sum;
   }
 
+  /** Results of the last sample2(). */
+  private sa = 0;
+  private sb = 0;
+
+  /**
+   * Catmull-Rom sample of two fields at the same undisplaced world position (x, z): the cell and the
+   * weights are worked out once. Results in this.sa / this.sb.
+   */
+  private sample2(a: Float32Array, b: Float32Array, x: number, z: number): void {
+    const n = this.n;
+    const fx = (x / this.size) * n;
+    const fz = (z / this.size) * n;
+    const ix = Math.floor(fx);
+    const iz = Math.floor(fz);
+    const t = fx - ix;
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const u0 = -0.5 * t3 + t2 - 0.5 * t;
+    const u1 = 1.5 * t3 - 2.5 * t2 + 1;
+    const u2 = -1.5 * t3 + 2 * t2 + 0.5 * t;
+    const u3 = 0.5 * t3 - 0.5 * t2;
+    const s = fz - iz;
+    const s2 = s * s;
+    const s3 = s2 * s;
+    // n is a power of two: masking wraps negative indices too.
+    const m = n - 1;
+    const c0 = (ix - 1) & m;
+    const c1 = ix & m;
+    const c2 = (ix + 1) & m;
+    const c3 = (ix + 2) & m;
+    let sa = 0;
+    let sb = 0;
+    for (let j = 0; j < 4; j++) {
+      const v = j === 0 ? -0.5 * s3 + s2 - 0.5 * s : j === 1 ? 1.5 * s3 - 2.5 * s2 + 1 : j === 2 ? -1.5 * s3 + 2 * s2 + 0.5 * s : 0.5 * s3 - 0.5 * s2;
+      const row = ((iz - 1 + j) & m) * n;
+      sa += (a[row + c0] * u0 + a[row + c1] * u1 + a[row + c2] * u2 + a[row + c3] * u3) * v;
+      sb += (b[row + c0] * u0 + b[row + c1] * u1 + b[row + c2] * u2 + b[row + c3] * u3) * v;
+    }
+    this.sa = sa;
+    this.sb = sb;
+  }
+
   /** Displacement (dx, dy, dz) of the surface point whose rest position is (x, z). */
   displacementAt(x: number, z: number, out: { x: number; y: number; z: number }): void {
     // (The wind sea is flattened under the monster wave: rogueField.seaScale, also on the GPU.)
     const k = rogueField.seaScale(x, z);
-    out.x = this.sample(this.dx, x, z) * k;
-    out.y = (this.sample(this.dy, x, z) + this.sample(this.vy, x, z) * this.lag()) * k;
-    out.z = this.sample(this.dz, x, z) * k;
+    this.sample2(this.dx, this.dz, x, z);
+    out.x = this.sa * k;
+    out.z = this.sb * k;
+    this.sample2(this.dy, this.vy, x, z);
+    out.y = (this.sa + this.sb * this.lag()) * k;
     // Rare analytic rogue-wave packet (also added by the GPU water vertex shader).
     rogueField.addDisplacement(x, z, out);
   }
@@ -148,7 +217,8 @@ export class CpuOcean {
     const px = this.rx;
     const pz = this.rz;
     const k = rogueField.seaScale(px, pz);
-    return (this.sample(this.dy, px, pz) + this.sample(this.vy, px, pz) * this.lag()) * k + this.rogueY(px, pz);
+    this.sample2(this.dy, this.vy, px, pz);
+    return (this.sa + this.sb * this.lag()) * k + this.rogueY(px, pz);
   }
 
   private rx = 0;
@@ -168,8 +238,12 @@ export class CpuOcean {
     const d = this.tmp;
     const m = rogueField.monster;
     if (!m.live) {
+      // (Horizontal shift only; without the monster seaScale is 1. The packet adds its own.)
       for (let it = 0; it < 4; it++) {
-        this.displacementAt(px, pz, d);
+        this.sample2(this.dx, this.dz, px, pz);
+        d.x = this.sa;
+        d.z = this.sb;
+        rogueField.addDisplacement(px, pz, d);
         px = x - d.x;
         pz = z - d.z;
       }
@@ -216,8 +290,9 @@ export class CpuOcean {
     const px = this.rx;
     const pz = this.rz;
     const k = rogueField.seaScale(px, pz);
-    const v = this.sample(this.vy, px, pz) * k;
-    out.h = this.sample(this.dy, px, pz) * k + v * this.lag() + this.rogueY(px, pz);
+    this.sample2(this.dy, this.vy, px, pz);
+    const v = this.sb * k;
+    out.h = this.sa * k + v * this.lag() + this.rogueY(px, pz);
     out.v = v + rogueField.verticalVelocity(px, pz);
   }
 

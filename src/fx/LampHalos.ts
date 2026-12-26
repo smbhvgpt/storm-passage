@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { LIGHTING_GLSL, lighting } from '../render/lighting';
+import { LIGHTING_GLSL, lighting, syncLampsLocal } from '../render/lighting';
 import type { BoatLamp } from '../boat/BoatModel';
 
 /**
@@ -13,6 +13,8 @@ import type { BoatLamp } from '../boat/BoatModel';
  *   L = sigma * I / b * integral p(psi) * vis * sector * exp(-sigma_t (t + r)) dpsi,
  * so the lantern's halo is cut by the wheelhouse (lanternVis), sidelights only glow in their
  * sectors, and the forward lobe of the drops gives the bright aureole near the lamp.
+ *
+ * The mesh works in the main scene (full resolution) or in `post.glow.scene` (half resolution).
  */
 
 const MAX_LAMPS = 10;
@@ -22,11 +24,13 @@ in vec4 aLampPos;  // xyz world, w quad radius (m)
 in vec4 aLampCol;  // rgb: colour * intensity (irradiance at 1 m), w: 1 for the lantern, 2 for the mast flood
 in vec4 aLampDir;  // xyz: sector centre (world), w: cos of the sector half-angle
 in vec2 aLampBias; // x: back-half quad pulled toward the camera by this much (m); y: 1 = front half
+uniform float uTexel; // half-res glow pass: metres per target pixel at 1 m (0 = drawn at full res)
 out vec3 vWorld;
 flat out vec4 vPos;
 flat out vec4 vCol;
 flat out vec4 vDir;
 flat out float vFront;
+flat out float vCore;
 void main() {
   vec4 c = viewMatrix * vec4(aLampPos.xyz, 1.0);
   float R = aLampPos.w;
@@ -50,6 +54,9 @@ void main() {
   vCol = aLampCol;
   vDir = aLampDir;
   vFront = aLampBias.y;
+  // The 1/b core is cut off at 0.12 m. At half res a distant lamp's core would fall between the
+  // pixels and pulse as it crosses them, so there it is never narrower than the pixel grid resolves.
+  vCore = max(0.12, 0.75 * uTexel * -c.z);
 }`;
 
 const FRAG = /* glsl */ `
@@ -60,6 +67,7 @@ flat in vec4 vPos;
 flat in vec4 vCol;
 flat in vec4 vDir;
 flat in float vFront;
+flat in float vCore;
 layout(location = 0) out vec4 outColor;
 float hgH(float c, float g) {
   float d = 1.0 + g * g - 2.0 * g * c;
@@ -85,7 +93,7 @@ void main() {
   float tc = dot(lp - ro, rd);
   float b = length(ro + rd * tc - lp);
   if (b > R) discard;
-  b = max(b, 0.12);
+  b = max(b, vCore);
   // Scattering angle psi = theta + pi/2 runs from psi0 (toward the camera) to psi1 (far side).
   // The front quad integrates up to the lamp's closest approach (psi = pi/2), the back one beyond.
   float t1 = tc + R;
@@ -102,7 +110,7 @@ void main() {
   // so the lit volume has the ragged structure of real lit rain instead of a smooth ball.
   vec3 wd3 = vec3(windDir.x, 0.0, windDir.y);
   vec3 cr3 = vec3(-windDir.y, 0.0, windDir.x);
-  vec3 acc = vec3(0.0);
+  float acc = 0.0;
   const int N = 5; // per half (front and back quads): the glow fills the screen when the camera is close, so keep it cheap
   for (int i = 0; i < N; i++) {
     // Samples crowd toward psi0, where the forward lobe of the drops peaks.
@@ -118,27 +126,28 @@ void main() {
     vec3 w = x - lp;
     float r = length(w);
     w /= max(r, 1e-4);
+    // Light reaching the sample first (sector x visibility): most samples of the shaded and sectored
+    // lamps are dark, and a dark one adds nothing whatever the drops there would do with the light.
+    float lit;
+    if (vCol.w > 1.5) {
+      // Mast work flood: its wide cone (lighting.floodDir / floodCos), hidden only by the hull and bulwarks.
+      lit = smoothstep(floodCos.x, floodCos.y, dot(w, floodDir));
+      if (lit > 0.0) lit *= floodVis(x);
+    } else if (vCol.w > 0.5) {
+      // Deck floodlight: the same cone (with the shade's spill) as lanternLight, and its occluders.
+      lit = (0.035 + 0.965 * smoothstep(lanternCos.x, lanternCos.y, dot(w, lanternDir))) * lanternVis(x);
+    } else {
+      lit = vDir.w < -1.5 ? 1.0 : smoothstep(vDir.w - 0.1, vDir.w + 0.05, dot(w, vDir.xyz));
+    }
+    if (lit <= 0.0) continue;
     float c = cos(psi);
     // Drops: a narrow diffraction/refraction aureole hugging the lamp, a broader lobe, an isotropic floor.
     float ph = 0.45 * hgH(c, 0.93) + 0.3 * hgH(c, 0.7) + 0.25 / (4.0 * PI);
-    float sector;
-    float vis = 1.0;
-    if (vCol.w > 1.5) {
-      // Mast work flood: its wide cone (lighting.floodDir / floodCos), hidden only by the hull and bulwarks.
-      sector = smoothstep(floodCos.x, floodCos.y, dot(w, floodDir));
-      vis = sector > 0.0 ? floodVis(x) : 0.0;
-    } else if (vCol.w > 0.5) {
-      // Deck floodlight: the same cone (with the shade's spill) as lanternLight, and its occluders.
-      sector = 0.035 + 0.965 * smoothstep(lanternCos.x, lanternCos.y, dot(w, lanternDir));
-      vis = lanternVis(x);
-    } else {
-      sector = vDir.w < -1.5 ? 1.0 : smoothstep(vDir.w - 0.1, vDir.w + 0.05, dot(w, vDir.xyz));
-    }
     vec3 xp = x - wd3 * windSpeed * 0.8 * time;
     vec3 sq = vec3(dot(xp, wd3) * 0.22, xp.y * 0.45, dot(xp, cr3) * 0.6);
     float m = vn3H(sq) * 0.65 + vn3H(sq * 2.7 + 5.1) * 0.35;
     float med = 0.3 + 1.9 * m * m;
-    acc += vec3(ph * sector * vis * med * exp(-sigT * (max(t, 0.0) + r)) * dpsi);
+    acc += ph * lit * med * exp(-sigT * (max(t, 0.0) + r)) * dpsi;
   }
   vec3 col = vCol.rgb * uSigma / b * acc;
   // Fade the quad's edge out smoothly.
@@ -210,10 +219,17 @@ export class LampHalos {
       uniforms: {
         ...(lighting as unknown as Record<string, THREE.IUniform>),
         uSigma: { value: this.sigma },
+        uTexel: { value: 0 },
       },
       vertexShader: VERT,
       fragmentShader: FRAG,
-      blending: THREE.AdditiveBlending,
+      // Additive colour that leaves alpha alone: the glow target keeps its depth there (GlowPass).
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneFactor,
       transparent: true,
       depthWrite: false,
       depthTest: true,
@@ -222,11 +238,16 @@ export class LampHalos {
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 46;
     this.mesh.name = 'LampHalos';
+    // Set by GlowPass on its own scene only; 0 in the main scene (full resolution).
+    this.mesh.onBeforeRender = (_renderer, from) => {
+      this.mat.uniforms.uTexel.value = (from.userData.glowTexel as number | undefined) ?? 0;
+    };
     scene.add(this.mesh);
   }
 
   /** rain: 0..1 rain intensity (Rain.intensity). */
   update(rain: number): void {
+    syncLampsLocal();
     const sig = this.sigmaFloor + (this.sigma - this.sigmaFloor) * THREE.MathUtils.clamp(rain, 0, 1);
     this.mat.uniforms.uSigma.value = sig;
     const M = this.boat.group.matrixWorld;
@@ -279,8 +300,9 @@ export class LampHalos {
     this.aBias.needsUpdate = true;
   }
 
-  /** Writes the back and front instances of one lamp; returns the next free slot. */
+  /** Writes the back and front instances of one lamp (none when it is off); returns the next free slot. */
   private put(k: number, p: THREE.Vector3, R: number, r: number, g: number, b: number, lantern: number, d: THREE.Vector3, cosHalf: number, bias: number): number {
+    if (r + g + b <= 0) return k;
     const P = this.aPos.array as Float32Array;
     const C = this.aCol.array as Float32Array;
     const D = this.aDir.array as Float32Array;

@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { lighting } from '../render/lighting';
+import { GlowPass } from './GlowPass';
 import { LensDrops, fullscreenTriangle } from './LensDrops';
 import {
-  ADAPT_FRAG, AVG_FRAG, BACKDROP_FRAG, COMPOSITE_FRAG, DOF_GATHER_FRAG, DOF_PREP_FRAG, DOF_RESOLVE_FRAG, DOF_TILE_FRAG,
+  ADAPT_FRAG, AVG_FRAG, BACKDROP_FRAG, COMPOSITE_FRAG, COMPOSITE_VERT, DOF_GATHER_FRAG, DOF_PREP_FRAG, DOF_RESOLVE_FRAG, DOF_TILE_FRAG,
   DOWNSAMPLE_FRAG, FOG_FRAG, FS_VERT, FXAA_FRAG, GHOST_FRAG, LAMP_GLARE_FRAG, LUM_FRAG, MOTION_BLUR_FRAG, STAR_FRAG, UPSAMPLE_FRAG,
 } from './shaders';
 
@@ -171,7 +172,8 @@ type RT = THREE.WebGLRenderTarget;
 
 /**
  * Camera-footage post chain. Scene -> `hdr` (HalfFloat, 4x MSAA, depth+stencil with a sampleable
- * DepthStencil depth texture) -> motion blur -> depth of field (half-res gather) -> bloom mip chain
+ * DepthStencil depth texture) -> motion blur -> depth of field (half-res gather) -> [half-res lamp
+ * glow (GlowPass), added in the first bloom level and the composite] -> bloom mip chain
  * -> metering/adaptation -> starburst, lens ghosts, frame average (global veiling glare), lamp glare
  * sources (searchlight / lantern / mast flood flux at the lens x visible fraction of the lamp face, 3x1) -> lens
  * drops -> composite (exposure, ACES, sRGB, CA, vignette, noise, sensor flare, lamp veiling glare
@@ -180,6 +182,8 @@ type RT = THREE.WebGLRenderTarget;
 export class Post {
   readonly hdr: THREE.WebGLRenderTarget;
   readonly lens: LensDrops;
+  /** Half-resolution lamp glow: add the halo and beam meshes to `glow.scene`; `glow.enabled = false` = full resolution. */
+  readonly glow: GlowPass;
   /** Exposure compensation in EV stops (applied on top of auto/manual exposure). */
   exposureCompensation = 0;
   // Comfort-first defaults: a calm, clean image. No grain, chromatic aberration, rolling-shutter
@@ -251,8 +255,13 @@ export class Post {
   readonly anchorHalf = new THREE.Vector3(3.6, 7.2, 9.2);
 
   private readonly renderer: THREE.WebGLRenderer;
+  /** Render size of the scene and every internal target (output size x internal scale). */
   private width = 1;
   private height = 1;
+  /** Size of the canvas the last pass writes to. */
+  private outWidth = 1;
+  private outHeight = 1;
+  private internalScale = 1;
   private readonly mbRT: RT;
   private readonly fogRT: RT;
   private readonly down: RT[] = [];
@@ -383,11 +392,13 @@ export class Post {
     };
     this.adapt = [new THREE.WebGLRenderTarget(1, 1, adaptOpts), new THREE.WebGLRenderTarget(1, 1, adaptOpts)];
 
-    const mk = (frag: string, uniforms: Record<string, THREE.IUniform>): THREE.ShaderMaterial =>
+    this.glow = new GlowPass(depthTexture, FX_LAYER);
+
+    const mk = (frag: string, uniforms: Record<string, THREE.IUniform>, vert = FS_VERT): THREE.ShaderMaterial =>
       new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
         uniforms,
-        vertexShader: FS_VERT,
+        vertexShader: vert,
         fragmentShader: frag,
         depthTest: false,
         depthWrite: false,
@@ -427,6 +438,8 @@ export class Post {
       tSrc: { value: null },
       srcTexel: { value: new THREE.Vector2() },
       karis: { value: 0 },
+      tGlow: { value: this.glow.texture },
+      glowOn: { value: 0 },
     });
     this.upMat = mk(UPSAMPLE_FRAG, {
       tLow: { value: null },
@@ -530,6 +543,7 @@ export class Post {
     this.backdrop.renderOrder = -1e9;
     this.backdrop.layers.set(FX_LAYER);
     this.backdrop.name = 'PostBackdrop';
+    this.backdrop.add(this.glow.fullRes);
     this.compMat = mk(COMPOSITE_FRAG, {
       tScene: { value: this.hdr.texture },
       tBloom: { value: null },
@@ -540,6 +554,10 @@ export class Post {
       tDof: { value: this.dofHalfRT.texture },
       tDepth: { value: depthTexture },
       dofOn: { value: 0 },
+      tGlow: { value: this.glow.texture },
+      glowOn: { value: 0 },
+      tGlowNear: { value: this.glow.nearTexture },
+      invDepth: { value: this.glow.invDepth },
       tGhost: { value: this.ghostRT.texture },
       tAvg: { value: this.avgRT.texture },
       ghostAmount: { value: 0 },
@@ -569,7 +587,7 @@ export class Post {
       lampAux: { value: this.lampAux },
       lampGlare: { value: 1 },
       radPerUv: { value: 0.28 },
-    });
+    }, COMPOSITE_VERT);
 
     this.fxaaMat = mk(FXAA_FRAG, {
       tSrc: { value: this.ldrRT.texture },
@@ -584,10 +602,37 @@ export class Post {
     this.setSize(w, h);
   }
 
+  /** Output (canvas) size. The scene is rendered at this size times the internal scale. */
   setSize(w: number, h: number): void {
+    this.outWidth = Math.max(1, Math.floor(w));
+    this.outHeight = Math.max(1, Math.floor(h));
+    this.resizeTargets();
+  }
+
+  /**
+   * Renders the scene and every internal pass at `s` (0.25..1) times the output size; the last pass
+   * scales it up, so the canvas never changes size. Re-allocates the targets: change it rarely.
+   */
+  setInternalScale(s: number): void {
+    s = Math.min(1, Math.max(0.25, s));
+    if (s === this.internalScale) return;
+    this.internalScale = s;
+    this.resizeTargets();
+  }
+
+  /** Width and height the scene is actually rendered at (pixels), for effects sized in pixels. */
+  get renderWidth(): number {
+    return this.width;
+  }
+
+  get renderHeight(): number {
+    return this.height;
+  }
+
+  private resizeTargets(): void {
     this.mbHistory = false;
-    w = Math.max(1, Math.floor(w));
-    h = Math.max(1, Math.floor(h));
+    const w = Math.max(1, Math.round(this.outWidth * this.internalScale));
+    const h = Math.max(1, Math.round(this.outHeight * this.internalScale));
     this.width = w;
     this.height = h;
     this.hdr.setSize(w, h);
@@ -625,6 +670,7 @@ export class Post {
     (this.mbMat.uniforms.resolution.value as THREE.Vector2).set(w, h);
     (this.compMat.uniforms.resolution.value as THREE.Vector2).set(w, h);
     this.lens.setSize(w, h);
+    this.glow.setSize(w, h);
   }
 
   /**
@@ -641,10 +687,17 @@ export class Post {
     r.autoClear = false;
     this.frame = (this.frame + 1) % 65536;
     const src = this.stageScene(dt, camera, opts);
-    const u = this.dofResolveMat.uniforms;
-    u.tColor.value = src;
-    u.dofOn.value = this.dofActive ? 1 : 0;
-    this.pass(this.dofResolveMat, this.preRT);
+    if (this.dofActive || src === this.hdr.texture) {
+      const u = this.dofResolveMat.uniforms;
+      u.tColor.value = src;
+      u.dofOn.value = this.dofActive ? 1 : 0;
+      this.pass(this.dofResolveMat, this.preRT);
+      this.backdropMat.uniforms.tSrc.value = this.preRT.texture;
+    } else {
+      // Without depth of field the resolve is a plain copy: the backdrop reads the stage's own target.
+      // (Never hdr itself, which the backdrop is drawn into: that case takes the copy above.)
+      this.backdropMat.uniforms.tSrc.value = src;
+    }
     this.preDone = true;
     r.autoClear = prevAutoClear;
   }
@@ -673,6 +726,11 @@ export class Post {
     this.preDone = false;
     const anchor = opts.anchor;
 
+    // ---- 1c. half-res lamp glow (nothing below draws into hdr, so its depth is free to read) ----
+    if (!this.glow.ready) this.glow.render(r, camera);
+    const glowOn = this.glow.ready;
+    this.glow.ready = false;
+
     // ---- 2. bloom downsample chain ----
     const dm = this.downMat.uniforms;
     let srcW = this.width;
@@ -683,6 +741,7 @@ export class Post {
       // No Karis firefly weighting during a flash: it would throw away most of the bolt core's
       // energy (a 2-3 px line of extreme radiance) before the bloom spreads it into its halo.
       dm.karis.value = i === 0 && opts.flash < 0.02 ? 1 : 0;
+      dm.glowOn.value = i === 0 && glowOn ? 1 : 0;
       this.pass(this.downMat, this.down[i]);
       srcW = this.down[i].width;
       srcH = this.down[i].height;
@@ -806,9 +865,12 @@ export class Post {
 
     // ---- 5. lens drops ----
     const dropsOn = s.drops && this.lens.enabled;
+    // A dry lens has nothing to draw or refract; `dropsOn` still drives the wetness.
+    let dropTaps = false;
     if (dropsOn) {
       this.lens.update(dt, camera, opts.windDir, opts.rain);
-      this.lens.render(r);
+      dropTaps = !this.lens.dry;
+      if (dropTaps) this.lens.render(r);
     }
 
     // ---- 6. composite to screen ----
@@ -827,6 +889,7 @@ export class Post {
     cm.halation.value = s.halation ? s.halationStrength : 0;
     cm.starAmount.value = starOn ? starGain : 0;
     cm.dofOn.value = dofOn ? 1 : 0;
+    cm.glowOn.value = glowOn ? 1 : 0;
     cm.ghostAmount.value = ghostsOn ? s.ghostStrength : 0;
     cm.veilGlobal.value = veilOn ? s.veilGlobal : 0;
     cm.caAmount.value = s.chromaticAberration ? s.chromatic : 0;
@@ -835,7 +898,7 @@ export class Post {
     cm.gradeAmount.value = s.grade ? 1 : 0;
     (cm.whiteBalance.value as THREE.Vector3).copy(s.whiteBalance);
     cm.blackLevel.value = s.blackLevel;
-    cm.dropsOn.value = dropsOn ? 1 : 0;
+    cm.dropsOn.value = dropTaps ? 1 : 0;
     cm.dropRefraction.value = s.dropRefraction;
     // (Rolling-shutter tear removed for comfort: s.rollingShutter is ignored.)
     cm.wetness.value = dropsOn ? this.lens.wetness : 0;
@@ -950,6 +1013,29 @@ export class Post {
     this.mbHistory = false;
   }
 
+  /**
+   * The chain's full-screen materials on throw-away meshes, for the shader warm-up. `first`: what every
+   * frame draws into a target; `screen`: what draws to the canvas (three.js compiles that differently);
+   * `later`: what a wet lens or the Ultra level adds. (Starburst and ghosts are off on every level.)
+   */
+  warmScenes(): { first: THREE.Scene; screen: THREE.Scene; later: THREE.Scene } {
+    const make = (mats: THREE.Material[]): THREE.Scene => {
+      const s = new THREE.Scene();
+      for (const m of mats) s.add(new THREE.Mesh(this.quad.geometry, m));
+      return s;
+    };
+    return {
+      first: make([
+        this.fogMat, this.downMat, this.upMat, this.lumMat, this.adaptMat, this.avgMat, this.lampMat, this.compMat,
+        ...this.glow.materials,
+      ]),
+      screen: make([this.fxaaMat]),
+      later: make([
+        this.mbMat, this.dofPrepMat, this.dofTileMat, this.dofGatherMat, this.dofResolveMat, ...this.lens.materials,
+      ]),
+    };
+  }
+
   /** Forget history (camera cut / teleport): no blur this frame, exposure snaps to the scene. */
   reset(): void {
     this.hasPrev = false;
@@ -976,6 +1062,7 @@ export class Post {
     for (const t of [this.ldrRT, this.ghostRT, this.avgRT, this.lampRT, this.preRT, this.dofPrepRT, this.dofTileRT, this.dofHalfRT]) t.dispose();
     for (const t of this.adapt) t.dispose();
     this.lens.dispose();
+    this.glow.dispose();
     this.quad.geometry.dispose();
     for (const m of [this.mbMat, this.fogMat, this.downMat, this.upMat, this.lumMat, this.adaptMat, this.compMat, this.starMat, this.ghostMat, this.avgMat, this.lampMat,
       this.dofPrepMat, this.dofTileMat, this.dofGatherMat, this.dofResolveMat, this.backdropMat, this.fxaaMat]) m.dispose();
@@ -1007,6 +1094,9 @@ export class Post {
   private pass(mat: THREE.ShaderMaterial, target: RT | null): void {
     this.quad.material = mat;
     this.renderer.setRenderTarget(target);
+    // Every pass here overwrites its whole target (NoBlending), so the old contents are never needed:
+    // a full clear lets tile-based GPUs start from an empty tile instead of reading them back.
+    this.renderer.clear(true, false, false);
     this.renderer.render(this.scene, this.cam);
   }
 }

@@ -26,6 +26,25 @@ export interface OceanLamp {
   lantern: boolean;
 }
 
+/** Compile-time switches of the water shader (OceanMesh.setDefines). */
+export interface OceanDefines {
+  /** Heightfield shadowing of the boat's lamps by the waves (default on; the Low level turns it off). */
+  waveShadow?: boolean;
+  /** Compiles the debug views in (pick one with the `debugMode` uniform). Slower; default off. */
+  debug?: boolean;
+  /** Not exact (drops faint foam flecks on calm water): skips the whitecap lookups there. Default off. */
+  whitecapSkip?: boolean;
+  /** Same picture: reads the low-sky ring per vertex instead of per pixel. Default off, to be measured. */
+  envRingVs?: boolean;
+}
+
+const DEFINE_NAMES: Record<keyof OceanDefines, string> = {
+  waveShadow: 'WAVE_SHADOW',
+  debug: 'WATER_DEBUG',
+  whitecapSkip: 'WHITECAP_SKIP',
+  envRingVs: 'ENV_RING_VS',
+};
+
 /**
  * Continuous distance-dependent LOD (CDLOD) quadtree. World-aligned nodes, so vertices
  * never swim; vertices morph to the coarser lattice before a level change, so no cracks.
@@ -85,9 +104,8 @@ export class OceanMesh {
       boatFwd: { value: new THREE.Vector3(0, 0, 1) },
       lodFocus: { value: new THREE.Vector3(0, 0, FOCUS_BIAS) },
       foamTex: { value: makeFoamTexture() },
+      /** Debug view number (see waterShader.ts); only read after setDefines({ debug: true }). */
       debugMode: { value: 0 },
-      /** Heightfield shadowing of the lantern / searchlight by the waves (0 = off, for A/B). */
-      waveShadow: { value: 1 },
       /** Near-surface spume/spindrift haze strength (0 = off, 1 = default). */
       spumeHaze: { value: 1 },
       /** Rain on the sea (0..1): drop ring waves near the camera and rain roughness further out. */
@@ -99,6 +117,8 @@ export class OceanMesh {
     };
     this.material = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
+      // (false = not defined. All names stay listed, so a switch flipped back finds its old program.)
+      defines: { WAVE_SHADOW: 1, WATER_DEBUG: false, WHITECAP_SKIP: false, ENV_RING_VS: false },
       uniforms,
       vertexShader: WATER_VS,
       fragmentShader: LIGHTING_GLSL + WATER_FS,
@@ -147,6 +167,25 @@ export class OceanMesh {
     old.deleteAttribute('inst'); // shared with the new geometry: keep its GPU buffer
     old.dispose();
     this.material.uniforms.patchRes.value = res;
+  }
+
+  /**
+   * Compile-time switches: only the named ones change. A real change recompiles the water shader at
+   * its next draw (a variant already used is kept by three.js and costs nothing), so set them before
+   * a compileAsync warm-up rather than in the middle of play.
+   */
+  setDefines(d: OceanDefines): void {
+    const defs = this.material.defines;
+    let changed = false;
+    for (const key of Object.keys(DEFINE_NAMES) as (keyof OceanDefines)[]) {
+      const on = d[key];
+      if (on === undefined) continue;
+      const value = on ? 1 : false;
+      if (defs[DEFINE_NAMES[key]] === value) continue;
+      defs[DEFINE_NAMES[key]] = value;
+      changed = true;
+    }
+    if (changed) this.material.needsUpdate = true;
   }
 
   update(camera: THREE.Camera): void {

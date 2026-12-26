@@ -158,16 +158,22 @@ float ignF(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.0
 void main() {
   vec3 col = texture(tColor, vUv).rgb;
   float d = texture(tDepth, vUv).r;
+  // The sky carries its own haze, curtains and clouds (Sky.ts): nothing below applies to it.
+  if (d >= 0.999999) { outColor = vec4(col, 1.0); return; }
   vec4 w = invViewProj * vec4(vUv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
-  bool skyPx = d >= 0.999999;
   vec3 dir = normalize(w.xyz / w.w - camPos);
-  float dist = skyPx ? 1e5 : length(w.xyz / w.w - camPos);
+  float dist = length(w.xyz / w.w - camPos);
   // Same rain-veil modulation of the flash-lit murk as the sky's horizon haze (Sky.ts); 1 at and
   // below the horizon, so geometry fogged by applyFog() still converges on it.
   // flashMurk (Sky.ts): the murk's own glow under the lit deck, part of the sky's horizon haze.
-  vec3 murk = flashMurk(dir);
+  vec3 murk = vec3(0.0);
   // The low sun's haze stays outside the veil factor (as in Sky.ts), so it does not jump per strike.
-  vec3 fc = fogColor + sunInscatter(dir) + (flashInscatterOnly(dir) + murk) * flashVeilHaze(dir, camPos);
+  vec3 fc = fogColor + sunInscatter(dir);
+  // Every flash term scales with these two: without a flash there is nothing to veil.
+  if (flashSky > 0.0 || dot(flashColor, vec3(1.0)) > 0.0) {
+    murk = flashMurk(dir);
+    fc += (flashInscatterOnly(dir) + murk) * flashVeilHaze(dir, camPos);
+  }
   // The lightning-lit rain curtains (Sky.ts flashCurtain) are part of the murk's far-field colour.
   // The sky carries them already, and the water shader converges its far field on the sky's horizon
   // (env map), so the distant sea has them too; here they only set what denser murk tends toward.
@@ -176,7 +182,7 @@ void main() {
   // takes its far field (fog fraction 0.2 -> 0.6) from the sky's horizon, which carries flashMurk;
   // add the murk glow for the part applyFog's fraction leaves out, so the sea brightens steadily into
   // the horizon haze under a flash instead of dipping into a dark band before it.
-  if (!skyPx && flashSky > 1e-4) {
+  if (flashSky > 1e-4) {
     vec3 wq = w.xyz / w.w;
     float hA = max(0.5 * (wq.y + camPos.y), 0.0);
     float fA = 1.0 - exp(-dist * fogDensity * (1.0 + 2.5 * exp(-hA / 6.0)));
@@ -190,7 +196,7 @@ void main() {
   // change. The sky itself has its own matching horizon haze (Sky.ts). The excess only counts beyond
   // ~80 m: the subject on a long lens keeps its punch (the eye reads near murk from the rain and
   // spray drawn in front of it), while the swell a few hundred metres off dissolves.
-  if (!skyPx && lowHaze > 0.0) {
+  if (lowHaze > 0.0) {
     vec3 wp = w.xyz / w.w;
     float hAvg = max(0.5 * (wp.y + camPos.y), 0.0);
     float extra = max(7.0 * exp(-hAvg / 9.0) - 2.5 * exp(-hAvg / 6.0), 0.0);
@@ -201,7 +207,7 @@ void main() {
   // there read as noise over the brightest part of the frame) and faded out toward the horizon so the
   // far sea meets the plain sky without a seam.
   float structFade = 1.0 - smoothstep(1000.0, 2500.0, dist);
-  if (fogStruct > 0.0 && dist > 20.0 && !skyPx && structFade > 0.0) {
+  if (fogStruct > 0.0 && dist > 20.0 && structFade > 0.0) {
     // March from 20 m to the surface.
     float t0 = 20.0;
     float t1 = min(dist, 2500.0);
@@ -242,6 +248,123 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------------------------
+// Half-resolution lamp glow (GlowPass.ts): the halos and the searchlight beam are smooth except where
+// the opaque scene cuts them off, so they are drawn at half size with the inverse view depth (1/m) of
+// the surface behind each texel in alpha, and depth tells the blur and the upsample which texels
+// belong to the same surface. A texel covers 2x2 pixels, which at an edge show two surfaces: the glow
+// is kept in two layers, up to the farthest of the four and, only where that is another surface, up to
+// the nearest. So a rail one or two pixels wide cuts the glow the same way wherever it falls on the grid.
+const GLOW_COMMON = /* glsl */ `
+// How far the surfaces at inverse depths z agree with one at iz: 1 on the same surface, falling fast
+// once they are more than ~3% apart. (Inverse depth is linear across the screen on a plane, so the
+// sea at a grazing angle still counts as one surface.) Smooth, so nothing pops as edges move, and
+// never 0: where nothing agrees (a sliver between two other surfaces) the closest one counts.
+vec4 glowAgree(vec4 z, float iz) {
+  vec4 x = (z - iz) / (0.03 * iz + 0.0003);
+  x *= x;
+  return 1.0 / (1.0 + x * x);
+}
+// How far texels with nearest and farthest inverse depths n and f show an edge: 0 = one surface (the
+// near layer is empty there), 1 = two that no longer agree.
+vec4 glowEdge(vec4 n, vec4 f) {
+  return smoothstep(0.8, 1.6, (n - f) / (0.03 * f + 0.0003));
+}
+`;
+
+// Pass 1: depth of the matching 2x2 pixels, into the glow target's own depth buffer (for the depth
+// test) and its alpha. Far layer: the farthest, so a thin wire cannot punch crawling holes in the glow
+// around it. Near layer: the nearest at an edge; elsewhere depth 0, which no glow passes (so the lamps
+// are only shaded again along edges), and alpha 0.
+export const GLOW_DEPTH_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D tDepth;
+uniform vec2 invDepth;   // 1 / view depth = x + y * depth buffer value
+uniform float nearLayer; // 0 = far layer, 1 = near layer
+layout(location = 0) out vec4 outColor;
+${GLOW_COMMON}
+void main() {
+  ivec2 sz = textureSize(tDepth, 0);
+  ivec2 p = 2 * ivec2(gl_FragCoord.xy);
+  // Two by two pixels. An odd size leaves one over, so there the texels are three wide and overlap: a
+  // wire in a column that no texel covers would flash as it crosses it.
+  ivec2 e = min(p + 1 + (sz & 1), sz - 1);
+  float d = 0.0;
+  float dN = 1.0;
+  for (int y = p.y; y <= e.y; y++) {
+    for (int x = p.x; x <= e.x; x++) {
+      float q = texelFetch(tDepth, ivec2(x, y), 0).r;
+      d = max(d, q);
+      dN = min(dN, q);
+    }
+  }
+  float iz = invDepth.x + invDepth.y * d;
+  if (nearLayer > 0.5) {
+    float izN = invDepth.x + invDepth.y * dN;
+    bool edge = glowEdge(vec4(izN), vec4(iz)).x > 0.0;
+    d = edge ? dN : 0.0;
+    iz = edge ? izN : 0.0;
+  }
+  gl_FragDepth = d;
+  outColor = vec4(0.0, 0.0, 0.0, iz);
+}
+`;
+
+// Pass 2 (after the glow itself): depth-aware 3x3 tent. It removes the ray march's fixed grain, which
+// at half res would otherwise show twice as coarse. Alpha keeps the texel's own depth.
+export const GLOW_BLUR_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D tGlow;
+layout(location = 0) out vec4 outColor;
+${GLOW_COMMON}
+ivec2 px, hi;
+vec4 at(int x, int y) { return texelFetch(tGlow, clamp(px + ivec2(x, y), ivec2(0), hi), 0); }
+void main() {
+  px = ivec2(gl_FragCoord.xy);
+  hi = textureSize(tGlow, 0) - 1;
+  vec4 c = at(0, 0);
+  vec4 e0 = at(-1, 0), e1 = at(1, 0), e2 = at(0, -1), e3 = at(0, 1);
+  vec4 d0 = at(-1, -1), d1 = at(1, -1), d2 = at(-1, 1), d3 = at(1, 1);
+  vec4 we = glowAgree(vec4(e0.a, e1.a, e2.a, e3.a), c.a) * 0.5;
+  vec4 wd = glowAgree(vec4(d0.a, d1.a, d2.a, d3.a), c.a) * 0.25;
+  vec3 s = c.rgb + e0.rgb * we.x + e1.rgb * we.y + e2.rgb * we.z + e3.rgb * we.w
+         + d0.rgb * wd.x + d1.rgb * wd.y + d2.rgb * wd.z + d3.rgb * wd.w;
+  outColor = vec4(s / (1.0 + dot(we + wd, vec4(1.0))), c.a);
+}
+`;
+
+// Pass 2 of the near layer: the same tent over the texels of both layers that show the centre's surface.
+export const GLOW_BLUR_NEAR_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D tGlow;     // the near layer as drawn
+uniform sampler2D tGlowFar;  // the finished far layer
+layout(location = 0) out vec4 outColor;
+${GLOW_COMMON}
+void main() {
+  ivec2 px = ivec2(gl_FragCoord.xy);
+  ivec2 hi = textureSize(tGlow, 0) - 1;
+  vec4 c = texelFetch(tGlow, px, 0);
+  if (c.a <= 0.0) { // not an edge: empty
+    outColor = vec4(0.0);
+    return;
+  }
+  vec3 s = c.rgb;
+  float sw = 1.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      if (x == 0 && y == 0) continue;
+      ivec2 p = clamp(px + ivec2(x, y), ivec2(0), hi);
+      vec4 a = texelFetch(tGlow, p, 0);
+      vec4 b = texelFetch(tGlowFar, p, 0);
+      vec2 w = glowAgree(vec4(a.a, b.a, 0.0, 0.0), c.a).xy * (x == 0 || y == 0 ? 0.5 : 0.25);
+      s += a.rgb * w.x + b.rgb * w.y;
+      sw += w.x + w.y;
+    }
+  }
+  outColor = vec4(s / sw, c.a);
+}
+`;
+
+// ---------------------------------------------------------------------------------------------
 // Bloom: 13-tap downsample (Jimenez, "Next Generation Post Processing in Call of Duty: AW").
 // The first pass uses a Karis (luma-weighted) average per 2x2 block to stop fireflies.
 export const DOWNSAMPLE_FRAG = /* glsl */ `
@@ -249,10 +372,13 @@ precision highp float;
 uniform sampler2D tSrc;
 uniform vec2 srcTexel;
 uniform float karis;
+uniform sampler2D tGlow;  // half-res lamp glow, not yet in the scene (first level only)
+uniform float glowOn;
 in vec2 vUv;
 layout(location = 0) out vec4 outColor;
 ${COMMON}
 vec3 tap(vec2 o) { return min(texture(tSrc, vUv + o * srcTexel).rgb, vec3(65000.0)); }
+vec3 gtap(vec2 o) { return texture(tGlow, vUv + o * srcTexel).rgb; }
 float kw(vec3 c) { return 1.0 / (1.0 + lumOf(c)); }
 void main() {
   vec3 a = tap(vec2(-2.0, 2.0)), b = tap(vec2(0.0, 2.0)), c = tap(vec2(2.0, 2.0));
@@ -260,6 +386,18 @@ void main() {
   vec3 g = tap(vec2(-2.0, -2.0)), h = tap(vec2(0.0, -2.0)), i = tap(vec2(2.0, -2.0));
   vec3 j = tap(vec2(-1.0, 1.0)), k = tap(vec2(1.0, 1.0));
   vec3 l = tap(vec2(-1.0, -1.0)), m = tap(vec2(1.0, -1.0));
+  if (glowOn > 0.5) {
+    // Added per tap, so the Karis weights see the same radiance as if it were in the scene. The glow
+    // has this pass's own resolution: nine taps are its texels, the inner four lie between them.
+    vec3 ga = gtap(vec2(-2.0, 2.0)), gb = gtap(vec2(0.0, 2.0)), gc = gtap(vec2(2.0, 2.0));
+    vec3 gd = gtap(vec2(-2.0, 0.0)), ge = gtap(vec2(0.0, 0.0)), gf = gtap(vec2(2.0, 0.0));
+    vec3 gg = gtap(vec2(-2.0, -2.0)), gh = gtap(vec2(0.0, -2.0)), gi = gtap(vec2(2.0, -2.0));
+    a += ga; b += gb; c += gc; d += gd; e += ge; f += gf; g += gg; h += gh; i += gi;
+    j += (ga + gb + gd + ge) * 0.25;
+    k += (gb + gc + ge + gf) * 0.25;
+    l += (gd + ge + gg + gh) * 0.25;
+    m += (ge + gf + gh + gi) * 0.25;
+  }
   vec3 r;
   if (karis > 0.5) {
     vec3 g0 = (a + b + d + e) * 0.25, g1 = (b + c + e + f) * 0.25;
@@ -448,6 +586,29 @@ void main() {
 // static luma dither. Comfort: no film grain, sensor noise or rolling-shutter tear (they made the
 // image "boil" and flicker); the only noise is a fixed +-1 code luma dither against banding.
 // A = display luma (for the FXAA pass) when lumaAlpha > 0.5.
+
+// The 1x1 and 3x1 state textures are read once per vertex instead of once per pixel.
+export const COMPOSITE_VERT = /* glsl */ `
+uniform sampler2D tAdapt;     // 1x1 exposure state
+uniform sampler2D tAvg;       // 1x1 frame-average radiance
+uniform sampler2D tLampGlare; // 3x1: lamp irradiance at the lens * visibility (searchlight, lantern, mast flood)
+out vec2 vUv;
+flat out float vExpo;
+flat out vec3 vAvg;
+flat out vec3 vLamp0;
+flat out vec3 vLamp1;
+flat out vec3 vLamp2;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+  vExpo = texelFetch(tAdapt, ivec2(0, 0), 0).g;
+  vAvg = texelFetch(tAvg, ivec2(0, 0), 0).rgb;
+  vLamp0 = texelFetch(tLampGlare, ivec2(0, 0), 0).rgb;
+  vLamp1 = texelFetch(tLampGlare, ivec2(1, 0), 0).rgb;
+  vLamp2 = texelFetch(tLampGlare, ivec2(2, 0), 0).rgb;
+}
+`;
+
 export const COMPOSITE_FRAG = /* glsl */ `
 precision highp float;
 uniform sampler2D tScene;
@@ -458,11 +619,13 @@ uniform sampler2D tStar;    // starburst spikes (half res, scene units)
 uniform sampler2D tDof;     // half-res depth-of-field gather (A = foreground coverage)
 uniform sampler2D tDepth;
 uniform float dofOn;
+uniform sampler2D tGlow;    // half-res lamp glow, A = inverse view depth (GlowPass)
+uniform sampler2D tGlowNear; // the same up to the nearer surface at edges, A = 0 elsewhere
+uniform float glowOn;
+uniform vec2 invDepth;      // 1 / view depth = x + y * depth buffer value
 uniform sampler2D tGhost;   // lens ghosts (quarter res, scene units)
-uniform sampler2D tAvg;     // 1x1 frame-average radiance
 uniform float ghostAmount;
 uniform float veilGlobal;
-uniform sampler2D tAdapt;   // 1x1 exposure state
 uniform sampler2D tHaze;    // wide bloom level (1/16 res upsample): soft storm haze
 uniform float hazeMix;      // energy-conserving mix toward tHaze (0 = off)
 uniform float lumaAlpha;    // 1: write display luma to A (FXAA follows), 0: A = 1
@@ -482,15 +645,20 @@ uniform float blackLevel;   // black pedestal (display-linear; 0 = none)
 uniform float dropsOn;
 uniform float dropRefraction;
 uniform float wetness;
-uniform sampler2D tLampGlare; // 3x1: lamp irradiance at the lens * visibility (searchlight, lantern, mast flood)
 uniform vec4 lampUv;          // xy searchlight, zw lantern (screen uv)
 uniform vec4 lampAux;         // xy mast work flood (screen uv)
 uniform float lampGlare;      // gain on the lamp scatter PSF (0 = off)
 uniform float radPerUv;       // radians per uv unit vertically (2 tan(fov/2))
 in vec2 vUv;
+flat in float vExpo;          // exposure multiplier (COMPOSITE_VERT)
+flat in vec3 vAvg;            // frame-average radiance
+flat in vec3 vLamp0;          // lamp irradiance at the lens: searchlight, lantern, mast flood
+flat in vec3 vLamp1;
+flat in vec3 vLamp2;
 layout(location = 0) out vec4 outColor;
 ${COMMON}
 ${DOF_COMMON}
+${GLOW_COMMON}
 
 // Lens scatter PSF (per steradian) of a point source, normalised to integrate to 1 over the plane:
 // p(theta) = t0 / (2 pi (theta^2 + t0^2)^1.5). Two scales: a tight aureole around the image of
@@ -549,11 +717,34 @@ vec3 sceneCA(vec2 uv) {
   return vec3(a.r, 0.5 * (a.g + b.g), b.b);
 }
 
+// The half-res glow at full res: bilinear, but only between texels (of either layer) on the same surface
+// as this pixel, so the glow behind the wheelhouse or a rail does not bleed over it. Explicit LOD: safe
+// in any branch.
+vec3 glowAt(vec2 uv) {
+  float iz = invDepth.x + invDepth.y * textureLod(tDepth, uv, 0.0).r;
+  ivec2 sz = textureSize(tGlow, 0);
+  ivec2 hi = sz - 1;
+  vec2 p = uv * vec2(sz) - 0.5;
+  ivec2 i = ivec2(floor(p));
+  vec2 f = fract(p);
+  ivec2 p00 = clamp(i, ivec2(0), hi), p10 = clamp(i + ivec2(1, 0), ivec2(0), hi);
+  ivec2 p01 = clamp(i + ivec2(0, 1), ivec2(0), hi), p11 = clamp(i + ivec2(1, 1), ivec2(0), hi);
+  vec4 a = texelFetch(tGlow, p00, 0), b = texelFetch(tGlow, p10, 0);
+  vec4 c = texelFetch(tGlow, p01, 0), d = texelFetch(tGlow, p11, 0);
+  vec4 an = texelFetch(tGlowNear, p00, 0), bn = texelFetch(tGlowNear, p10, 0);
+  vec4 cn = texelFetch(tGlowNear, p01, 0), dn = texelFetch(tGlowNear, p11, 0);
+  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+  vec4 z = vec4(a.a, b.a, c.a, d.a), zn = vec4(an.a, bn.a, cn.a, dn.a);
+  vec4 wn = w * glowEdge(zn, z) * glowAgree(zn, iz);
+  w *= glowAgree(z, iz);
+  return (a.rgb * w.x + b.rgb * w.y + c.rgb * w.z + d.rgb * w.w
+        + an.rgb * wn.x + bn.rgb * wn.y + cn.rgb * wn.z + dn.rgb * wn.w) / dot(w + wn, vec4(1.0));
+}
+
 void main() {
   vec2 uv = vUv;
   float aspect = resolution.x / resolution.y;
-  vec4 st = texture(tAdapt, vec2(0.5));
-  float expo = st.g;
+  float expo = vExpo;
 
   vec3 col = sceneCA(uv);
   // Depth of field: the half-res gather replaces the sharp image where the CoC exceeds ~1 px.
@@ -562,6 +753,8 @@ void main() {
     float a = max(smoothstep(0.6, 1.5, abs(cocOf(texture(tDepth, uv).r))), db.a);
     col = mix(col, db.rgb, a);
   }
+  // The lamp halos and the searchlight beam belong to the scene: added before anything the lens does.
+  if (glowOn > 0.5) col += glowAt(uv);
 
   // ---- water drops on the front element ----
   // Drops only redirect light (refraction, total internal reflection at steep rims); they never add
@@ -587,7 +780,9 @@ void main() {
       vec2 off = g * dropRefraction;
       off.x /= aspect;
       vec2 ruv = clamp(uv + off, vec2(0.001), vec2(0.999));
-      vec3 inner = mix(texture(tScene, ruv).rgb, texture(tSoft, ruv).rgb, 0.65);
+      vec3 seen = texture(tScene, ruv).rgb;
+      if (glowOn > 0.5) seen += glowAt(ruv);
+      vec3 inner = mix(seen, texture(tSoft, ruv).rgb, 0.65);
       // Steep rims: total internal reflection and strong refraction send light out of the aperture.
       float rim = smoothstep(0.3, 1.8, slope);
       // The curved surface also gathers light from a wide cone, so a lamp anywhere near shows up
@@ -618,11 +813,11 @@ void main() {
   float bs = min(bloomStrength * wetK * (1.0 + 0.2 * clamp(glowBoost, 0.0, 1.0)), 0.12);
   col = mix(col, bloom, bs);
   col += wide * veil * wetK;
-  col += texture(tStar, uv).rgb * starAmount * wetK;
+  if (starAmount > 0.0) col += texture(tStar, uv).rgb * starAmount * wetK;
   // Global veiling glare: a fraction of all incoming light, spread evenly, and the lens ghosts of
   // very bright sources (both off by default).
-  col += texture(tAvg, vec2(0.5)).rgb * veilGlobal * wetK;
-  col += texture(tGhost, uv).rgb * ghostAmount * wetK;
+  col += vAvg * veilGlobal * wetK;
+  if (ghostAmount > 0.0) col += texture(tGhost, uv).rgb * ghostAmount * wetK;
   // Storm haze: a broad, low-contrast, energy-conserving glow from the wide bloom levels. It gives
   // the wet air its softness and lifts the deepest shadows gently (instead of noise), without
   // crushing anything. The source is capped near display white so a lamp or a lightning bolt
@@ -637,11 +832,8 @@ void main() {
   // rendered lamp face): added over everything, so a crest or rail in front of the lamp is washed
   // over instead of cutting a hard line through the glow.
   if (lampGlare > 0.0) {
-    vec4 g0 = texelFetch(tLampGlare, ivec2(0, 0), 0);
-    vec4 g1 = texelFetch(tLampGlare, ivec2(1, 0), 0);
-    vec4 g2 = texelFetch(tLampGlare, ivec2(2, 0), 0);
-    col += (lampVeil(uv, lampUv.xy, g0.rgb, aspect) + lampVeil(uv, lampUv.zw, g1.rgb, aspect)
-          + lampVeil(uv, lampAux.xy, g2.rgb, aspect)) * lampGlare;
+    col += (lampVeil(uv, lampUv.xy, vLamp0, aspect) + lampVeil(uv, lampUv.zw, vLamp1, aspect)
+          + lampVeil(uv, lampAux.xy, vLamp2, aspect)) * lampGlare;
   }
 
   // ---- exposure ----

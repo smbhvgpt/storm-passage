@@ -147,6 +147,7 @@ export class Controls {
     if (this.gate?.()) return;
     this.started = true;
     this.overlay.classList.add('hidden');
+    setTimeout(() => this.overlay.classList.add('gone'), 1000); // after its fade (index.html .start)
     document.body.classList.add('at-helm');
     void this.audio.start();
     this.onBegin?.();

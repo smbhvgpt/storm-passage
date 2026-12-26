@@ -19,6 +19,17 @@ export interface GreenWaterEvent {
   local: THREE.Vector3;
 }
 
+/** What BoatPhysics.save() keeps. */
+export interface BoatState {
+  cg: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+  velocity: THREE.Vector3;
+  angularVelocity: THREE.Vector3;
+  time: number;
+  /** Per-probe state: depth, slam cooldown, time and height out of the water; per-side cooldown. */
+  probes: Float64Array[];
+}
+
 const RHO = 1025;
 const RHO_AIR = 1.225;
 const SUB_DT = 1 / 120;
@@ -275,6 +286,31 @@ export class BoatPhysics {
     this.updatePose();
   }
 
+  /** Copy of the hull's motion, for restore(). */
+  save(): BoatState {
+    return {
+      cg: this.cg.clone(),
+      quaternion: this.quaternion.clone(),
+      velocity: this.velocity.clone(),
+      angularVelocity: this.angularVelocity.clone(),
+      time: this.time,
+      probes: [this.depth, this.cooldown, this.outTime, this.outHeight, this.sideCooldown].map((a) => a.slice()),
+    };
+  }
+
+  /** Puts the boat back exactly as it was at save(). */
+  restore(s: BoatState): void {
+    this.cg.copy(s.cg);
+    this.quaternion.copy(s.quaternion);
+    this.velocity.copy(s.velocity);
+    this.angularVelocity.copy(s.angularVelocity);
+    this.time = s.time;
+    [this.depth, this.cooldown, this.outTime, this.outHeight, this.sideCooldown].forEach((a, i) => a.set(s.probes[i]));
+    this.slams.length = 0;
+    this.greenWater.length = 0;
+    this.updatePose();
+  }
+
   probeSubmersion(i: number): number {
     return this.depth[i];
   }
@@ -285,7 +321,8 @@ export class BoatPhysics {
     if (!(dt > 0)) return;
     dt = Math.min(dt, 0.1);
     this.sampleWater(dt);
-    const n = Math.max(1, Math.ceil(dt / SUB_DT - 1e-6));
+    // A little slack: a 16.68 ms frame is two substeps, not three, so frames cost the same.
+    const n = Math.max(1, Math.ceil(dt / SUB_DT - 0.15));
     const h = dt / n;
     for (let k = 0; k < n; k++) this.substep(h, (k + 1) * h - dt, input);
     this.time += dt;

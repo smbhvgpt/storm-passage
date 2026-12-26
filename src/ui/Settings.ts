@@ -16,6 +16,8 @@ export interface SettingsHooks {
   fps?: (on: boolean) => void;
   /** Graphics quality changed from the menu (not called at construction). */
   quality?: (level: QualityLevel) => void;
+  /** "Run speed test" pressed (the menu closes itself). */
+  speedTest?: () => void;
 }
 
 export interface SettingsOptions {
@@ -89,6 +91,15 @@ export class Settings {
       panel.appendChild(row);
       this.boxes.set(k, box);
     }
+    const test = document.createElement('button');
+    test.className = 'settings-test';
+    test.type = 'button';
+    test.textContent = 'Run speed test';
+    test.addEventListener('click', () => {
+      this.root.classList.remove('open');
+      this.hooks.speedTest?.();
+    });
+    panel.appendChild(test);
     this.root.append(gear, panel);
     gear.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -101,6 +112,11 @@ export class Settings {
     document.addEventListener('click', () => this.root.classList.remove('open'));
     document.body.appendChild(this.root);
     for (const [k] of LABELS) this.apply(k);
+  }
+
+  /** The menu is open. */
+  get isOpen(): boolean {
+    return this.root.classList.contains('open');
   }
 
   /** Current quality shown in the menu. */

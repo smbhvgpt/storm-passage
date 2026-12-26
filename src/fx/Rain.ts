@@ -490,20 +490,24 @@ float vn3(vec3 p) {
              mix(mix(h31(i + vec3(0, 0, 1)), h31(i + vec3(1, 0, 1)), f.x), mix(h31(i + vec3(0, 1, 1)), h31(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
 // Height of the big waves (cascade 0) under world xz: fixed-point inversion of the choppy map.
-// Also returns how strongly the crest there is breaking (0..1, from the Jacobian of cascade 0).
-float seaH(vec2 xz, out float brk) {
-  brk = 0.0;
+// Also returns where in the cascade that is, for seaBreak.
+float seaH(vec2 xz, out vec2 uv) {
+  uv = vec2(0.0);
   if (uTile0.x <= 0.0) return 0.0;
   vec2 r = xz;
   vec3 d = textureLod(uDisp0, r / uTile0.x + uTile0.y, 0.0).xyz;
   r = xz - d.xz;
-  vec2 uv = r / uTile0.x + uTile0.y;
+  uv = r / uTile0.x + uTile0.y;
   d = textureLod(uDisp0, uv, 0.0).xyz;
+  return d.y;
+}
+// How strongly the crest at seaH's uv is breaking (0..1, from the Jacobian of cascade 0).
+float seaBreak(vec2 uv) {
+  if (uTile0.x <= 0.0) return 0.0;
   // Breaking crests: the folding (low Jacobian) part of the wave and the lee just downwind of it,
   // where the torn spume is carried. Sample slightly upwind so the plume trails the crest.
   float J = textureLod(uDeriv0, uv - windDir * (6.0 / uTile0.x), 0.0).z;
-  brk = smoothstep(0.85, 0.5, J);
-  return d.y;
+  return smoothstep(0.85, 0.5, J);
 }
 void main() {
   if (uInside > 0.5 ? gl_FrontFacing : !gl_FrontFacing) discard;
@@ -551,22 +555,27 @@ void main() {
     vec3 x = ro + rd * t;
     float ax = dot(x - spotPos, spotDir);
     if (ax < 0.0 || ax > uLen) continue;
-    float brk;
-    float h = seaH(x.xz, brk);
-    float above = x.y - h;
-    if (above < 0.0) {
-      if (rd.y < 0.0) break;
-      continue;
-    }
-    vec3 dl = x - spotPos;
-    float dist2 = dot(dl, dl);
-    float dLamp = sqrt(dist2);
-    vec3 L = -dl / dLamp;
     float c = dot(normalize(x - apex), spotDir);
     // Reflector beam: a flat-topped core with a narrow penumbra (a defined shaft, not a jet), plus
     // a faint stray-light skirt.
     float pc = smoothstep(spotCos.y, spotCos.x, c);
     float prof = pc * pc * (3.0 - 2.0 * pc) + 0.08 * smoothstep(uCosSkirt, spotCos.y, c);
+    // Outside the lit cone a sample adds nothing. A ray looking down must still find the wave that
+    // ends it there (or the beam beyond would show through the crest); one looking up need not.
+    if (prof <= 0.0 && rd.y >= 0.0) continue;
+    vec2 seaUv;
+    float h = seaH(x.xz, seaUv);
+    float above = x.y - h;
+    if (above < 0.0) {
+      if (rd.y < 0.0) break;
+      continue;
+    }
+    if (prof <= 0.0) continue;
+    float brk = seaBreak(seaUv);
+    vec3 dl = x - spotPos;
+    float dist2 = dot(dl, dl);
+    float dLamp = sqrt(dist2);
+    vec3 L = -dl / dLamp;
     vec3 E = spotColor * prof / ((dLamp + r0) * (dLamp + r0));
     float cs = dot(L, rd);
     // Rain and spume: a very narrow diffraction core (drops are ~1000 wavelengths across), a broader
@@ -632,7 +641,11 @@ export class Rain {
   private readonly sheets: THREE.Mesh;
   private readonly sheetGeo: THREE.InstancedBufferGeometry;
   private readonly sheetMat: THREE.ShaderMaterial;
-  private readonly beam: THREE.Mesh;
+  /**
+   * Searchlight beam glow. Drawn with the rest of the rain, or at half resolution if it is moved into
+   * `post.glow.scene` (it updates itself either way; purely additive, alpha untouched).
+   */
+  readonly beam: THREE.Mesh;
   private readonly beamMat: THREE.ShaderMaterial;
   private readonly q = new THREE.Quaternion();
   private readonly zAxis = new THREE.Vector3(0, 0, 1);
@@ -836,7 +849,13 @@ export class Rain {
       },
       vertexShader: BEAM_VERT,
       fragmentShader: BEAM_FRAG,
-      blending: THREE.AdditiveBlending,
+      // Additive colour that leaves alpha alone: the glow target keeps its depth there (GlowPass).
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneFactor,
       transparent: true,
       depthWrite: false,
       depthTest: true,

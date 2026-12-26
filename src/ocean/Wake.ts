@@ -42,6 +42,11 @@ vec4 prevAt(ivec2 p) {
   if (p.x < 0 || p.y < 0 || p.x >= RES || p.y >= RES) return vec4(0.0);
   return texelFetch(prevTex, p, 0);
 }
+// Mean of the 2x2 texels around texel corner q (one bilinear tap); texels outside the map count as 0.
+vec4 prevQuad(vec2 q) {
+  vec2 w = clamp(min(q, float(RES) - q) + 0.5, 0.0, 1.0);
+  return textureLod(prevTex, q / float(RES), 0.0) * (w.x * w.y);
+}
 float hashW(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
   p3 += dot(p3, p3.yzx + 33.33);
@@ -58,7 +63,10 @@ void main() {
   ivec2 pix = ivec2(gl_FragCoord.xy);
   ivec2 src = pix + shiftTex;
   vec4 c = prevAt(src);
-  vec4 avg = 0.25 * (prevAt(src + ivec2(1, 0)) + prevAt(src - ivec2(1, 0)) + prevAt(src + ivec2(0, 1)) + prevAt(src - ivec2(0, 1)));
+  // Tent filter (the four corners of the texel): the same spread as the mean of the 4 neighbours, but
+  // that one overshoots once diffK > 0.5 (below ~42 fps) and flips the finest detail every frame.
+  vec2 cq = vec2(src);
+  vec4 avg = 0.25 * (prevQuad(cq) + prevQuad(cq + vec2(1.0, 0.0)) + prevQuad(cq + vec2(0.0, 1.0)) + prevQuad(cq + 1.0));
   c = mix(c, avg, diffK);
   // Foam slowly bursts: exponential plus a small linear floor so it fully clears.
   c.r = max(c.r * exp(-dt * decayRate) - dt * 0.004, 0.0);
@@ -91,9 +99,14 @@ void main() {
 
   // Hull/water height offset (m), rebuilt every frame (no memory): the sea heaps into a cushion
   // at the bow, sags along the midbody at speed, and climbs the topsides when the hull plunges.
+  // The raise is held flat 1.5 m into the hull, where the plating and the deck mask hide it: the sea
+  // mesh has 0.4-1 m cells there, and a vertex just inside the side that read 0 pulled the waterline
+  // down as the hull moved over the grid (jitter). Narrow again at the stern, so that the open water
+  // behind the transom is left alone; the band closes by itself at the stem.
   float hgt = 0.0;
   float ringT = 0.0;
-  if (side > -0.4 && abs(lz) < hl + 3.0) {
+  float inset = mix(1.5, 0.4, smoothstep(hl - 1.0, hl, -lz));
+  if (side > -inset && abs(lz) < hl + 3.0) {
     float ring = exp(-pow(max(side, 0.0) / 1.2, 2.0));
     ringT = exp(-pow(max(side, 0.0) / 0.7, 2.0));
     float spc = min(sp, 1.3);
@@ -176,7 +189,8 @@ void main() {
     sternG += 1.2 * (1.0 - propImm) * prop * exp(-pow(max(behind, 0.0) / 3.0, 2.0)) * core;
   }
   // Water that has climbed the plating drains back down it as fresh white churn, not clean water.
-  float drain = smoothstep(0.12, 0.35, hgt) * ringT;
+  // (Only in the band at the side: foam stamped further inside would be left astern as a wider wake.)
+  float drain = side > -0.4 ? smoothstep(0.12, 0.35, hgt) * ringT : 0.0;
   target = max(target, drain * 0.5);
   targetG = max(targetG, drain * 0.8);
   // Torn up by the turbulence right out to the hull.

@@ -6,6 +6,7 @@ import type { LighthouseStyle, RGB } from './layout';
  * Standard (three.js-lit) materials for the landmarks, patched so they fade into the storm murk with
  * exactly the law of lighting.ts applyFog() (the boat never needs it: it is always close; these
  * stand kilometres off). Post adds the structured murk and spume layer on top, from the depth buffer.
+ * envMap is EnvCapture.reflectionTexture: already prefiltered, so three.js has nothing to convert.
  */
 
 /** Uniforms shared by every landmark material (live values; ocean textures re-pointed per frame). */

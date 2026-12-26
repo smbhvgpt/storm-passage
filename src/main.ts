@@ -11,7 +11,7 @@ import { lighting } from './render/lighting';
 import { CameraRig } from './camera/CameraRig';
 import { FX_LAYER, Post } from './post/Post';
 import { BoatModel } from './boat/BoatModel';
-import { BoatPhysics, type BoatInput } from './boat/BoatPhysics';
+import { BoatPhysics, type BoatInput, type BoatState } from './boat/BoatPhysics';
 import { Spray } from './fx/Spray';
 import { Rain } from './fx/Rain';
 import { LampHalos } from './fx/LampHalos';
@@ -22,9 +22,13 @@ import { Hud } from './ui/Hud';
 import { Controls, START_THROTTLE } from './ui/Controls';
 import { Settings } from './ui/Settings';
 import { Touch } from './ui/Touch';
+import type { PerfHooks, PerfPanel, PerfPose, PerfSwitch } from './ui/PerfPanel';
 import { EncounterDirector } from './encounters/EncounterDirector';
+import { rogueField } from './encounters/rogueField';
 import { Landmarks } from './world/Landmarks';
+import { FrameGovernor } from './render/FrameGovernor';
 import { GpuTimer } from './render/GpuTimer';
+import { Warmup } from './render/Warmup';
 import { LANDMARKS } from './world/layout';
 import { currentStormNumber, makeRng } from './game/seed';
 import { bearingDeg, bearingDiff, headingToBearingDeg } from './game/nav';
@@ -35,11 +39,17 @@ import { Chart } from './ui/Chart';
 import { Radio, radioPhrase } from './ui/Radio';
 import { ChartButton, StartCard } from './ui/StartCard';
 import {
-  PerfWatch, QUALITY, QUALITY_NAMES, QualityPicker, loadQuality, probeDevice, recommendQuality, saveQuality, showToast,
-  type QualityLevel,
+  PerfWatch, QUALITY, QUALITY_NAMES, QualityPicker, forgetScale, loadQuality, loadScale, probeDevice, recommendQuality,
+  saveQuality, saveScale, showNote, showToast, type QualityLevel,
 } from './ui/Quality';
 
 performance.mark('storm-boot');
+const params = new URLSearchParams(location.search);
+/**
+ * ?fixed=1 (or storm.fixed = true): nothing moves or draws until storm.step() is called, and the CPU
+ * sea is solved in step instead of in the worker, so the same steps give the same pictures.
+ */
+let fixedStep = params.has('fixed');
 const canvas = document.createElement('canvas');
 document.getElementById('app')!.appendChild(canvas);
 
@@ -51,7 +61,8 @@ function fail(msg: string): never {
 }
 let renderer: THREE.WebGLRenderer;
 try {
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: true });
+  // (No depth or stencil on the canvas: only full-screen passes draw to it. Post.hdr has its own.)
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', depth: false, stencil: false });
 } catch {
   fail('Storm Passage needs WebGL 2. Enable hardware acceleration or try a current Chrome, Edge, Firefox or Safari.');
 }
@@ -62,7 +73,17 @@ renderer.setPixelRatio(1);
 renderer.autoClear = false;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-const gpuTimer = new GpuTimer(renderer.getContext() as WebGL2RenderingContext);
+// Reading a program's status back waits for the driver: only while developing or testing.
+renderer.debug.checkShaderErrors = import.meta.env.DEV || fixedStep;
+
+// --- Frame pacing: which animation frames are drawn, the time step, the render scale ---
+const governor = new FrameGovernor();
+const newGpuTimer = (): GpuTimer => {
+  const g = new GpuTimer(renderer.getContext() as WebGL2RenderingContext);
+  g.onSample = (ms) => governor.gpuSample(ms);
+  return g;
+};
+let gpuTimer = newGpuTimer();
 
 // --- Graphics quality: stored choice, else a guess from the device (the picker confirms it) ---
 const device = probeDevice(renderer.getContext());
@@ -81,13 +102,13 @@ const camera = new THREE.PerspectiveCamera(46, 1, 0.25, 20000);
 const spectra = buildCascades();
 const sim = new OceanSim(renderer, spectra, Q.fftSize);
 const cpu = new CpuOcean(spectra[0], { async: true });
+cpu.sync = fixedStep;
 const ocean = new OceanMesh(sim, Q.oceanPatch);
 ocean.mesh.renderOrder = 20;
 scene.add(ocean.mesh);
 const wake = new Wake(renderer);
-// Pre-warm the foam history so the sea starts mid-storm rather than freshly calm.
+// The foam history is pre-warmed up to here (boot()), so the sea starts mid-storm, not freshly calm.
 const START_TIME = 40;
-sim.prewarm(START_TIME);
 
 // --- Sky & weather ---
 lighting.windDir.value.set(WIND_DIR.x, WIND_DIR.z);
@@ -95,6 +116,7 @@ lighting.windSpeed.value = WIND_SPEED;
 const sky = new Sky();
 scene.add(sky.mesh);
 const env = new EnvCapture(Q.envSize);
+env.cubeMs = Q.envMs;
 const nBeforeLightning = scene.children.length;
 const lightning = new Lightning(scene);
 // Depth-less FX (bolts, rain, spray, halos) render after depth of field and motion blur, so they
@@ -117,7 +139,7 @@ scene.add(hemi);
 // --- Boat ---
 const boat = new BoatModel();
 scene.add(boat.group);
-boat.setEnvMap(env.target.texture, 1);
+boat.setEnvMap(env.reflectionTexture, 1);
 const physics = new BoatPhysics(boat, cpu, new THREE.Vector3(0, 0, 0));
 // Today's storm: the same orders, start heading and encounter rhythm for every player of the day.
 const storm = currentStormNumber();
@@ -134,33 +156,34 @@ toFxLayer(spray.mesh);
 const hullSpray = new HullSpray(boat, physics, cpu, spray);
 spray.setNavLamps(boat.lamps);
 const deckWater = new DeckWater(boat, physics);
-// Boat lamps that cast shadows. They ride rigidly with their casters, so between shadow-map
-// refreshes (quality) only their matrices need to follow the boat.
-const shadowLights: (THREE.Light & { shadow: THREE.LightShadow })[] = [];
-boat.group.traverse((o) => {
-  const l = o as THREE.Light & { shadow?: THREE.LightShadow };
-  if (l.isLight && l.castShadow && l.shadow) shadowLights.push(l as THREE.Light & { shadow: THREE.LightShadow });
-});
 const encounters = new EncounterDirector(scene, {
   ocean: cpu, spray, boatLength: boat.dims.length, boatBeam: boat.dims.beam, seed: plan.seed, landmarks: LANDMARKS,
 });
 encounters.hold = true; // clocks start when the helm is taken
 const halos = new LampHalos(scene, boat);
 // Fixed open-world landmarks: lighthouses, a wreck, a platform, sea stacks (beams/glare on FX_LAYER).
-const landmarks = new Landmarks(scene, { sim, ocean: cpu, spray, envMap: env.target.texture });
+const landmarks = new Landmarks(scene, { sim, ocean: cpu, spray, envMap: env.reflectionTexture });
 const teleTmp = new THREE.Vector3();
 toFxLayer(halos.mesh);
+// Lights on both layers: with another number of lights in the FX pass than in the main one, three.js
+// would look up the program of every lit material again in each of them.
+scene.traverse((o) => {
+  if ((o as THREE.Light).isLight) o.layers.enable(FX_LAYER);
+});
 
 // --- Camera, post, audio, UI ---
 const rig = new CameraRig(camera, canvas);
 rig.yaw = startYaw + Math.PI + 0.45;
 const post = new Post(renderer, 1, 1);
 scene.add(post.backdrop);
-renderer.shadowMap.autoUpdate = false; // two scene passes per frame: update shadows once
+post.glow.scene.add(halos.mesh, rain.beam); // drawn at half resolution (GlowPass)
+renderer.shadowMap.autoUpdate = false; // drawn when boat.syncShadows() asks for it
+const warmup = new Warmup(renderer, scene, camera, post, ocean);
 const audio = new StormAudio();
 const settings = new Settings({
   quality: (l) => {
     saveQuality(l);
+    forgetScale(l); // picked by hand: from full size again
     applyQuality(l);
   },
   sound: (on) => audio.setMuted(!on),
@@ -170,6 +193,7 @@ const settings = new Settings({
   encounters: (on) => {
     encounters.enabled = on;
   },
+  speedTest: () => void openPerf(true),
 }, { quality: qLevel });
 const controls = new Controls(canvas, audio, settings);
 const touch = new Touch(controls, rig, audio);
@@ -205,6 +229,17 @@ let phraseRng = makeRng(plan.seed ^ 0x9e37);
 let passage: Passage | null = null;
 /** Seconds until the Coastguard's opening call (daily passage), < 0 = none pending. */
 let welcomeIn = -1;
+/** While a test runs, what it must give back afterwards. The passage, encounters and chart stand still. */
+let testRun: {
+  boat: BoatState;
+  time: number;
+  view: { yaw: number; pitch: number; distance: number };
+  autopilot: BoatInput | null;
+  heading: number | null;
+  scale: number;
+  rogue: number;
+  monster: number;
+} | null = null;
 const shareUrl = (): string => `${location.origin}${location.pathname}?storm=${storm}`;
 controls.onKey = (k) => {
   if (k === 'm' && !pui.endOpen) chart.toggle();
@@ -284,7 +319,9 @@ encounters.onEvent = (e) => {
   passage?.note(e);
 };
 // Any approach within the charting radius on this run counts on the end card (first or revisit).
-landmarks.discovery.onApproach = (i) => passage?.charted(landmarks.defs[i].id);
+landmarks.discovery.onApproach = (i) => {
+  if (!testRun) passage?.charted(landmarks.defs[i].id);
+};
 
 // Compass ribbon markers: fixed objects, refreshed in place every frame (the compass copies them).
 const cmpMarkers: CompassMarker[] = [];
@@ -318,29 +355,51 @@ function applyDusk(k: number): void {
   hemi.intensity = dayHemi * dim;
 }
 
-// Dynamic resolution: trade pixels for a steady frame rate.
-let resScale = 1;
-// Pixel budget (per quality level): at Ultra ~2.1 MP (1080p) of HDR + 4x MSAA is what the post
-// chain and spray can afford; beyond that, the soft storm image hides the difference far better
-// than the GPU hides the cost.
-function resize(): void {
+// Size of the canvas: window x pixel ratio, within the level's pixel budget. At Ultra ~2.1 MP (1080p)
+// of HDR + 4x MSAA is what the post chain and spray can afford; beyond that, the soft storm image
+// hides the difference far better than the GPU hides the cost. The canvas keeps this size: when the
+// governor lowers the render scale, only Post's internal targets get smaller.
+let canvasW = 0;
+let canvasH = 0;
+/** Earliest time (performance.now()) the canvas may take that size; 0 = it has it. */
+let sizeDue = 0;
+canvas.style.width = '100vw';
+canvas.style.height = '100vh';
+const portrait = (): boolean => window.innerHeight > window.innerWidth;
+
+/**
+ * Works out the canvas size. The view follows at once (camera aspect; CSS stretches the canvas); the
+ * targets are re-allocated by applySize() at the start of a drawn frame, because resizing clears the
+ * canvas. `dragging`: wait until the window has kept its size for a moment, unless it was turned.
+ */
+function resize(dragging = false): void {
   // Re-read the pixel ratio each time: moving to another monitor or zooming changes it.
   const dpr = Math.min(window.devicePixelRatio || 1, Q.dprCap);
   const cssW = Math.max(window.innerWidth * dpr, 1);
   const cssH = Math.max(window.innerHeight * dpr, 1);
   const budget = Math.min(1, Math.sqrt(Q.pixelBudget / (cssW * cssH)));
   // One uniform scale for both axes (with a small minimum size) so the aspect ratio is kept.
-  const sc = Math.max(budget * resScale, 320 / cssW, 200 / cssH);
+  const sc = Math.max(budget, 320 / cssW, 200 / cssH);
   const w = Math.max(1, Math.round(cssW * sc));
   const h = Math.max(1, Math.round(cssH * sc));
-  renderer.setSize(w, h, false);
-  canvas.style.width = '100vw';
-  canvas.style.height = '100vh';
+  const turned = w > h !== canvas.width > canvas.height;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
-  post.setSize(w, h);
+  canvasW = w;
+  canvasH = h;
+  if (w === canvas.width && h === canvas.height) sizeDue = 0;
+  else sizeDue = performance.now() + (dragging && !turned && !fixedStep ? 120 : 0);
 }
-window.addEventListener('resize', resize);
+
+function applySize(): void {
+  if (sizeDue === 0 || performance.now() < sizeDue) return;
+  sizeDue = 0;
+  renderer.setSize(canvasW, canvasH, false);
+  post.setSize(canvasW, canvasH);
+  governor.noteReset('resize');
+}
+window.addEventListener('resize', () => resize(true));
+window.addEventListener('orientationchange', () => resize());
 // devicePixelRatio changes (dragging between displays) don't always fire 'resize'.
 const watchDpr = (): void => {
   matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => {
@@ -350,15 +409,31 @@ const watchDpr = (): void => {
 };
 watchDpr();
 
-let resProbe: { from: number; fps: number } | null = null;
-let resHoldUntil = 0;
-/** Forces a shadow-map refresh next frame (after a map-size change). */
-let shadowDirty = true;
+/** The start-up work is done (see boot()). */
+let booted = false;
+/** When the level was applied: a scale step soon after is this device's own, one much later is heat. */
+let levelAt = 0;
+const OWN_SCALE_MS = 120000;
+let scaleByHand = false;
+governor.onScale = (s) => {
+  post.setInternalScale(s);
+  if (!scaleByHand && !testRun && performance.now() - levelAt < OWN_SCALE_MS) saveScale(qLevel, portrait(), s);
+};
+/**
+ * Sets the governor's scale range from code (nothing is remembered for the next visit). `max`: the
+ * largest it may go back to when it gives up a frame rate (left out = as before).
+ */
+function setScale(floor: number, start: number, max?: number): void {
+  scaleByHand = true;
+  governor.setLimits({ floor, start, max });
+  scaleByHand = false;
+}
+
 const perfWatch = new PerfWatch();
 /**
  * Applies a graphics quality level. Everything is live (no reload): post features and MSAA, ocean
- * FFT resolution (foam history is re-warmed) and mesh density, wave shadowing, spray and rain
- * counts, env-map and lamp-shadow refresh, pixel budget and the dynamic-resolution floor.
+ * FFT resolution (the foam carries over) and mesh density, wave shadowing, spray and rain counts,
+ * env-map refresh, lamp-shadow size, pixel budget and the floor of the render scale.
  */
 function applyQuality(l: QualityLevel): void {
   qLevel = l;
@@ -372,24 +447,19 @@ function applyQuality(l: QualityLevel): void {
   ps.starburst = Q.starburst;
   landmarks.setQuality(Math.min(2, l) as 0 | 1 | 2);
   post.setSamples(Q.msaa);
-  if (sim.setResolution(Q.fftSize)) sim.prewarm(debug.simTime, 24);
+  sim.setResolution(Q.fftSize);
   ocean.setPatchRes(Q.oceanPatch);
-  ocean.material.uniforms.waveShadow.value = Q.waveShadow ? 1 : 0;
+  ocean.setDefines({ waveShadow: Q.waveShadow });
   spray.density = Q.spray;
   rain.density = Q.rain;
   env.setSize(Q.envSize);
-  for (const li of shadowLights) {
-    if (li.shadow.mapSize.x === Q.shadowSize) continue;
-    li.shadow.mapSize.set(Q.shadowSize, Q.shadowSize);
-    li.shadow.map?.dispose();
-    li.shadow.map = null;
-  }
-  shadowDirty = true;
-  resScale = 1;
-  resProbe = null;
-  resHoldUntil = 0;
-  perfWatch.reset();
+  env.cubeMs = Q.envMs;
+  boat.setShadowSize(Q.shadowSize);
+  levelAt = performance.now();
+  setScale(Q.resFloor, loadScale(l, portrait()), 1);
+  governor.noteReset('level');
   resize();
+  if (booted) warmup.restart();
 }
 
 // First visit: the graphics card comes up when the player takes the helm (the scene previews
@@ -421,6 +491,55 @@ function offerLowerQuality(): void {
   showToast(`Running at ${Math.round(debug.fps)} fps. Switch to ${QUALITY_NAMES[lower]} graphics?`, QUALITY_NAMES[lower], () => settings.setQuality(lower));
 }
 
+/** Parts of the frame that can be switched off (speed test, storm.effect()); true = as the level has them. */
+const effects: Record<PerfSwitch, boolean> = {
+  halos: true, beam: true, sky: true, sea: true, spray: true, post: true, sim: true, refresh: true,
+};
+const beamScatter = rain.beamScatter;
+/** Post settings while the extras are switched off. */
+let postKept: Partial<typeof post.settings> | null = null;
+function setEffect(e: PerfSwitch, on: boolean): void {
+  if (effects[e] === on) return;
+  effects[e] = on; // sim and refresh: read by run() and draw()
+  if (e === 'halos') halos.mesh.visible = on;
+  else if (e === 'sky') sky.mesh.visible = on;
+  else if (e === 'sea') ocean.mesh.visible = on;
+  else if (e === 'spray') spray.mesh.visible = rain.object.visible = on;
+  else if (e === 'beam') {
+    rain.beamScatter = on ? beamScatter : 0;
+    rain.update(0, camera); // it decides whether the beam shows
+  } else if (e === 'post') {
+    const ps = post.settings;
+    if (postKept) {
+      Object.assign(ps, postKept);
+      postKept = null;
+    } else {
+      postKept = { ...ps };
+      ps.bloom = ps.fxaa = ps.motionBlur = ps.dof = ps.flashCurtains = ps.drops = ps.halation = false;
+      ps.fogStructure = ps.lampGlare = 0;
+    }
+  }
+}
+
+/** Camera poses for image comparisons: the everyday view, close up, looking into the searchlight, far off. */
+const VIEWS = {
+  chase: { bearing: 0.3, pitch: 0.15, distance: 24 },
+  close: { bearing: 0.3, pitch: 0.15, distance: 9 },
+  bow: { bearing: 2.9, pitch: 0.15, distance: 24 },
+  far: { bearing: 0.3, pitch: 0.2, distance: 80 },
+} satisfies Record<string, PerfPose>;
+type ViewName = keyof typeof VIEWS;
+const heldView = { yaw: 0, pitch: 0, distance: 0 };
+/** Holds the camera at a pose measured from the heading of the start (null = the player's view again). */
+function holdView(p: PerfPose | null): void {
+  if (p) {
+    heldView.yaw = plan.startYaw + Math.PI + p.bearing;
+    heldView.pitch = p.pitch;
+    heldView.distance = p.distance;
+  }
+  rig.held = p ? heldView : null;
+}
+
 // Debug / automation hooks (used while tuning).
 const debug = {
   paused: false,
@@ -431,7 +550,65 @@ const debug = {
   holdHeading: null as number | null,
   /** Heading that points the bow into the oncoming sea. */
   intoSea: Math.atan2(-WIND_DIR.x, -WIND_DIR.z),
-  autoRes: true,
+  /** false = the governor keeps the frame rate and the render scale as they are. */
+  get autoRes() {
+    return !governor.frozen;
+  },
+  set autoRes(on: boolean) {
+    governor.frozen = !on;
+  },
+  governor,
+  // --- Speed test and image comparisons ---
+  /** Opens the speed panel (as ?perf=1); true = with the test's start card. */
+  speedTest(test = false) {
+    void openPerf(test);
+  },
+  get perf() {
+    return perf;
+  },
+  /** Fixed-step mode (as ?fixed=1): the game stands still between calls of step(). */
+  get fixed() {
+    return fixedStep;
+  },
+  set fixed(on: boolean) {
+    fixedStep = cpu.sync = on;
+    if (on) return;
+    governor.noteReset('visible');
+    if (!booted && !compiled) compileFirst(); // loaded with ?fixed=1 and never stepped: boot() waits for it
+  },
+  /**
+   * Runs and draws n frames of dt seconds at once; returns the scene clock. The same calls after the
+   * same page load give the same frames (a few cosmetic draws use Math.random: seed that first).
+   */
+  step(n = 1, dt = 1 / 60) {
+    if (!fixedStep) debug.fixed = true;
+    while (!booted) boot(true);
+    for (let i = 0; i < n; i++) {
+      clock += dt * 1000;
+      run(clock, dt);
+    }
+    return debug.simTime;
+  },
+  /** Holds the camera at a named pose (views) or a given one, from the heading of the start; null = the player's again. */
+  view(v: ViewName | PerfPose | null) {
+    holdView(typeof v === 'string' ? VIEWS[v] : v);
+  },
+  views: VIEWS,
+  /** Fixed camera path through all the views, 6 s each (3 s still, 3 s moving): the pose at t seconds. */
+  path(t: number) {
+    const names = Object.keys(VIEWS) as ViewName[];
+    const k = Math.max(0, t) / 6;
+    const a = VIEWS[names[Math.floor(k) % names.length]];
+    const b = VIEWS[names[(Math.floor(k) + 1) % names.length]];
+    const f = THREE.MathUtils.smoothstep(k % 1, 0.5, 1);
+    const mix = THREE.MathUtils.lerp;
+    holdView({ bearing: mix(a.bearing, b.bearing, f), pitch: mix(a.pitch, b.pitch, f), distance: mix(a.distance, b.distance, f) });
+  },
+  /** Switches one part of the frame off or back on: halos, beam, sky, sea, spray, post, sim, refresh. */
+  effect(e: PerfSwitch, on: boolean) {
+    setEffect(e, on);
+  },
+  effects,
   /** Graphics quality: storm.quality.set(0..3), .level, .preset, .offer() (slow-frame toast), .forget() (show the picker again on reload). */
   quality: {
     get level() {
@@ -503,11 +680,11 @@ const debug = {
     return gpuTimer.ms;
   },
   get resScale() {
-    return resScale;
+    return governor.scale;
   },
+  /** Sets the render scale (fraction of the canvas size). The governor may still lower it to the level's floor. */
   setRes(s: number) {
-    resScale = s;
-    resize();
+    setScale(Math.min(Q.resFloor, s), s, s);
   },
   // --- Passage (storm.passage, storm.plan, ...) ---
   storm,
@@ -578,71 +755,206 @@ const wakeSlamPool = Array.from({ length: 8 }, () => ({ world: new THREE.Vector3
 const audioParams: StormAudioParams = { wind: WIND_SPEED, rain: 0.85, throttle: 0, boatSpeed: 0, propOut: 0, cameraYaw: 0, cameraHeight: 5, cameraDistance: 20 };
 let greenCooldown = 0;
 
-let last = performance.now();
+// --- Speed test (?perf=1, or from the settings menu): loaded only when asked for ---
+let perf: PerfPanel | null = null;
+/** The speed test holds the loop still (it draws by itself through renderOnce). */
+let held = false;
+/** Clock (ms) of frames that no animation frame asked for: fixed steps and the test's own. */
+let clock = 0;
+const pixel = new Uint8Array(4);
+
+const perfHooks: PerfHooks = {
+  info: () => ({ quality: QUALITY_NAMES[qLevel], width: post.renderWidth, height: post.renderHeight, gpuMs: gpuTimer.ms }),
+  stats: () => governor.stats,
+  session(on) {
+    if (on) {
+      testRun = {
+        boat: physics.save(),
+        time: debug.simTime,
+        view: { yaw: rig.yaw, pitch: rig.pitch, distance: rig.distance },
+        autopilot: debug.autopilot,
+        heading: debug.holdHeading,
+        scale: governor.scale,
+        rogue: rogueField.b.x,
+        monster: rogueField.monster.b.x,
+      };
+      // The same sea, boat and heading every time, without a rogue wave left standing in it.
+      rogueField.b.x = rogueField.monster.b.x = 0;
+      lightning.auto = false;
+      chart.close();
+      debug.simTime = START_TIME;
+      cpu.jump(START_TIME);
+      post.lens.clear();
+      placeAtStart();
+    } else if (testRun) {
+      const was = testRun;
+      testRun = null;
+      rogueField.b.x = was.rogue;
+      rogueField.monster.b.x = was.monster;
+      lightning.auto = settings.values.lightning;
+      debug.autopilot = was.autopilot;
+      debug.holdHeading = was.heading;
+      debug.simTime = was.time;
+      cpu.jump(was.time);
+      physics.restore(was.boat);
+      fwd.set(0, 0, 1).applyQuaternion(physics.quaternion);
+      rig.setView(was.view);
+      rig.snap();
+      // A step down for the test's dearest view is not the player's (still behind the test's cover).
+      setScale(Q.resFloor, was.scale);
+    }
+  },
+  hold(on) {
+    held = on;
+    if (!on) governor.noteReset('visible');
+  },
+  renderOnce() {
+    // Every pass of a normal frame, with the scene's clock standing still.
+    clock += 1000 / 60;
+    applySize();
+    if (effects.sim) sim.update(debug.simTime, 0);
+    ocean.update(camera);
+    draw(clock, 0);
+  },
+  readback() {
+    const gl = renderer.getContext();
+    renderer.setRenderTarget(null);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  },
+  switches: Object.fromEntries((Object.keys(effects) as PerfSwitch[]).map((e) => [e, (on: boolean) => setEffect(e, on)])),
+  scale: { get: () => governor.scale, set: (s) => post.setInternalScale(s) },
+  pace: (mode) => governor.setPace(mode),
+  autopilot(on) {
+    debug.autopilot = on ? { throttle: START_THROTTLE, rudder: 0 } : null;
+    debug.holdHeading = on ? plan.startYaw : null;
+  },
+  camera: holdView,
+  flash() {
+    if (!settings.values.lightning) return false;
+    lightning.trigger({ distance: 2600, cloudToGround: true });
+    return true;
+  },
+};
+
+async function openPerf(test: boolean): Promise<void> {
+  try {
+    const m = await import('./ui/PerfPanel');
+    perf ??= new m.PerfPanel(perfHooks);
+    perf.open(test);
+  } catch (e) {
+    console.warn('speed test not loaded', e);
+    showNote('The speed test could not be loaded.');
+  }
+}
+
+// --- Start-up, page events ---
+/** The first frame's shaders are ready (or have been waited for long enough). */
+let compiled = false;
+let audioReady = false;
+/**
+ * Start-up work spread over animation frames before the first drawn one: the sea's foam history and
+ * the sounds, while the driver compiles. Returns true once the scene can be drawn. `now`: all at once.
+ */
+function boot(now = false): boolean {
+  let warm = false;
+  for (let i = 0; !warm && (now || i < 4); i++) warm = sim.prewarmStep(START_TIME);
+  if (!now) {
+    prepareAudio();
+    if (!warm || !compiled) return false;
+  }
+  booted = true;
+  warmup.restart();
+  return true;
+}
+function compileFirst(): void {
+  compiled = false;
+  const done = (): void => {
+    compiled = true;
+  };
+  try {
+    warmup.compile().then(done, done);
+  } catch {
+    done(); // the first frame then compiles what it needs, as without a warm-up
+  }
+}
+/** Makes the sounds in small slices up to the start (what is missing by then, audio.start() makes). */
+function prepareAudio(): void {
+  if (!audioReady) audioReady = audio.prepare(performance.now() + 3);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') governor.noteReset('visible');
+});
+// The browser may take the GPU away (long in the background, driver reset) and give it back empty.
+// three.js uploads everything again by itself; what was only ever drawn on the GPU starts over here.
+let contextLost = false;
+canvas.addEventListener('webglcontextlost', () => {
+  contextLost = true;
+});
+canvas.addEventListener('webglcontextrestored', () => {
+  contextLost = false;
+  gpuTimer = newGpuTimer();
+  env.invalidate();
+  boat.invalidateShadows();
+  spray.reset();
+  post.reset();
+  if (booted) sim.prewarm(debug.simTime, 24);
+  booted = false; // the programs are gone too: through boot() again
+  compileFirst();
+  governor.noteReset('context');
+});
+
 let firstFrameDone = false;
-let frameNo = 0;
-let prevFlashSky = 0;
-let fpsAcc = 0;
-let fpsFrames = 0;
-// Dynamic-resolution hysteresis state (seconds over / under budget, time of the last change).
-let resOverSec = 0;
-let resUnderSec = 0;
-let resLastChange = 0;
+let secondAt = 0;
+let cappedNoted = false;
 function frame(now: number): void {
   requestAnimationFrame(frame);
+  if (fixedStep || held || contextLost) return;
+  if (!booted && !boot()) return;
+  // Behind a menu a faster rate may be tried: a stumble there spoils nothing.
+  governor.calm = !testRun && (!controls.started || picker.open || pui.endOpen || settings.isOpen || debug.paused);
+  // Not every animation frame is drawn: an even rate looks smoother than a higher uneven one.
+  const tick = governor.begin(now);
+  if (!tick.render) return;
   if (!firstFrameDone) performance.mark('storm-frame1-start');
-  const realDt = THREE.MathUtils.clamp((now - last) / 1000, 0, 1 / 15);
-  last = now;
-  fpsAcc += realDt;
-  fpsFrames++;
-  if (fpsAcc > 1.0) {
-    debug.fps = fpsFrames / fpsAcc;
-    fpsAcc = 0;
-    fpsFrames = 0;
-    // Dynamic resolution. Prefer measured GPU time when the timer query gives sane values;
-    // otherwise lower resolution only if doing so actually raises the frame rate (the display
-    // rate can be throttled by the browser, which no resolution change will fix).
-    if (debug.autoRes) {
-      const prev = resScale;
-      const gpu = gpuTimer.ms > 0 && gpuTimer.ms < 60 ? gpuTimer.ms : -1;
-      const floor = Q.resFloor;
-      if (resProbe) {
-        if (debug.fps < resProbe.fps * 1.08) {
-          resScale = resProbe.from;
-          resHoldUntil = now + 20000;
-        }
-        resProbe = null;
-      } else if (now > resHoldUntil) {
-        // Comfort: strong hysteresis so sharpness never "breathes". Count consecutive 1 s samples
-        // over / under budget; step down only after ~3 s over, up only after ~10 s under, by one
-        // 0.1 step, and at most once every 8 s (each change also reallocates the post targets).
-        const over = gpu > 0 ? gpu > 14 : debug.fps < 50;
-        const under = gpu > 0 ? gpu < 9 : debug.fps > 58;
-        resOverSec = over ? resOverSec + 1 : 0;
-        resUnderSec = under ? resUnderSec + 1 : 0;
-        if (now - resLastChange >= 8000) {
-          if (resOverSec >= 3 && resScale > floor) {
-            if (gpu <= 0) resProbe = { from: resScale, fps: debug.fps };
-            resScale = Math.max(floor, Math.round((resScale - 0.1) * 100) / 100);
-          } else if (resUnderSec >= 10 && resScale < 1) {
-            resScale = Math.min(1, Math.round((resScale + 0.1) * 100) / 100);
-          }
-        }
-      }
-      if (prev !== resScale) {
-        resLastChange = now;
-        resOverSec = 0;
-        resUnderSec = 0;
-        resize();
-      }
-    }
-    // Still slow with the resolution at its floor (or resolution not helping): offer a lower level.
-    const resSpent = resScale <= Q.resFloor + 0.01 || now < resHoldUntil || !debug.autoRes;
-    const playing = controls.started && !picker.open && !debug.paused && document.visibilityState === 'visible';
-    if (perfWatch.sample(debug.fps, qLevel, resSpent, playing)) offerLowerQuality();
-    hud.setFps(debug.fps, `${QUALITY_NAMES[qLevel].toUpperCase()}  ·  ${Math.round(resScale * 100)}%`);
+  clock = now;
+  run(now, tick.dt);
+  if (!firstFrameDone) {
+    firstFrameDone = true;
+    performance.mark('storm-first-frame');
   }
-  frameNo++;
+  perf?.frame(now);
+  // Left-over preparations, a little per frame. The timing of these frames says nothing.
+  let busy = warmup.step();
+  if (!controls.started && !audioReady) {
+    prepareAudio();
+    busy = true;
+  }
+  if (busy) governor.noteReset('resize');
+  if (now - secondAt >= 1000) {
+    secondAt = now;
+    everySecond();
+  }
+}
+
+/** Frame-rate readout, and an offer or a note when the device cannot keep up. */
+function everySecond(): void {
+  const st = governor.stats;
+  debug.fps = st.fps;
+  hud.setFps(st.fps, `${QUALITY_NAMES[qLevel].toUpperCase()}  ·  ${Math.round(st.scale * 100)}%`);
+  if (perf?.running) return;
+  const playing = controls.started && !picker.open && !debug.paused;
+  if (st.capped) {
+    if (playing && !cappedNoted) {
+      cappedNoted = true;
+      showNote('Your device is limiting this page to 30 fps (Low Power Mode or heat).');
+    }
+  } else if (perfWatch.sample(governor.stuckSeconds, qLevel, playing)) offerLowerQuality();
+}
+
+/** One drawn frame: everything moves on by realDt seconds, then it is drawn. `now`: ms, for refreshes on a timer. */
+function run(now: number, realDt: number): void {
+  applySize();
   const dt = debug.paused ? 0 : realDt * debug.timeScale;
   debug.simTime += dt;
   const t = debug.simTime;
@@ -663,12 +975,16 @@ function frame(now: number): void {
   gpuTimer.begin();
   // Sea
   cpu.update(t);
-  sim.update(t, dt);
+  if (effects.sim) sim.update(t, dt);
   // Rogue-wave parameters for time t must be set before physics, camera and the ocean mesh sample them.
-  encounters.hold = !controls.started || pui.endOpen;
-  encounters.setPassageProgress(passage && passage.mode === 'daily' ? passage.progress : null);
-  // Heading from the previous frame's bow vector (fwd is refreshed after the physics step).
-  encounters.update(dt, t, camera, physics.position, physics.velocity, Math.atan2(fwd.x, fwd.z));
+  // (The passage stands still during a speed test: no clock, damage, encounters or chart.)
+  const voyage = testRun ? null : passage;
+  if (!testRun) {
+    encounters.hold = !controls.started || pui.endOpen;
+    encounters.setPassageProgress(voyage && voyage.mode === 'daily' ? voyage.progress : null);
+    // Heading from the previous frame's bow vector (fwd is refreshed after the physics step).
+    encounters.update(dt, t, camera, physics.position, physics.velocity, Math.atan2(fwd.x, fwd.z));
+  }
 
   // Boat
   if (dt > 0) {
@@ -679,6 +995,10 @@ function frame(now: number): void {
       audio.slam(Math.min(1.5, hit / 5), Math.atan2(physics.position.x - camera.position.x, physics.position.z - camera.position.z));
       spray.emit('slam', physics.position, physics.velocity, Math.min(2, hit / 4));
     }
+  } else {
+    // Paused: the last step's blows are not struck again on every frame.
+    physics.slams.length = 0;
+    physics.greenWater.length = 0;
   }
   boat.group.position.copy(physics.position);
   boat.group.quaternion.copy(physics.quaternion);
@@ -706,7 +1026,7 @@ function frame(now: number): void {
     // Raw slam strength (distance-attenuated): the rig only nods for blows above 0.6.
     rig.impulse(s.strength * Math.min(1, 37 / Math.max(d, 6)));
     audio.slam(Math.min(1.5, s.strength), Math.atan2(s.world.x - camera.position.x, s.world.z - camera.position.z));
-    passage?.addSlam(s.strength);
+    voyage?.addSlam(s.strength);
     // Spray reaches the lens when the camera is close and downwind of the impact.
     tmpV2.subVectors(camera.position, s.world);
     const downwind = tmpV2.dot(windDir3) / Math.max(tmpV2.length(), 1);
@@ -739,7 +1059,7 @@ function frame(now: number): void {
     }
     spray.emit('green', best.world, physics.velocity, Math.min(2, 0.4 + total * 2));
     audio.greenWater(Math.min(1.5, total * 2));
-    passage?.addGreenWater(total);
+    voyage?.addGreenWater(total);
     greenCooldown = 0.18;
   }
   // Bow wash where the flare meets the water: driven by how fast the flare plunges into the
@@ -764,24 +1084,24 @@ function frame(now: number): void {
   hullSpray.rain = rain.intensity;
   boat.rain.value = rain.intensity;
   for (const e of encounters.events) {
-    if (wakeSlams.length < wakeSlamPool.length) {
+    if (!testRun && wakeSlams.length < wakeSlamPool.length) {
       const ws = wakeSlamPool[wakeSlams.length];
       ws.world.copy(e.world);
       ws.strength = e.strength;
       wakeSlams.push(ws);
     }
   }
-  if (encounters.monsterImpact > 0) {
+  if (!testRun && encounters.monsterImpact > 0) {
     const mi = encounters.monsterImpact;
     rig.impulse(mi * 0.9);
     audio.slam(Math.min(1.5, mi), Math.atan2(physics.position.x - camera.position.x, physics.position.z - camera.position.z));
     audio.greenWater(Math.min(1.5, mi));
     post.lens.addSplash(mi * 0.8);
-    if (passage) {
+    if (voyage) {
       // bowOn: cosine between the bow and the way the wall comes from (head-on = 1). Measured against
       // the wave's travel, not the hazard bearing (that is the group's middle, down-sea once past).
       const bowOn = Math.cos((bearingDiff(encounters.monsterFrom, headingToBearingDeg(Math.atan2(fwd.x, fwd.z))) * Math.PI) / 180);
-      passage.addMonsterImpact(mi, physics.speed, bowOn);
+      voyage.addMonsterImpact(mi, physics.speed, bowOn);
     }
   }
   hullSpray.update(dt);
@@ -814,51 +1134,14 @@ function frame(now: number): void {
   rain.update(dt, camera);
   halos.update(rain.intensity);
   boat.glowSigma.value = halos.sigma * 0.45 * (0.4 + 0.6 * rain.intensity);
-  landmarks.update(dt, t, camera, physics.position, rain.intensity, renderer.domElement.height);
+  landmarks.update(dt, t, camera, physics.position, rain.intensity, post.renderHeight);
   // Passage clock and endings after charting (so a mark charted on arrival makes the end card).
-  passage?.update(dt, physics.position.x, physics.position.z, physics.speed);
+  voyage?.update(dt, physics.position.x, physics.position.z, physics.speed);
   spray.update(dt, camera, boatInfo);
 
-  // Render
-  // The sky cubemap changes slowly except in a flash: refresh it every Q.envEvery frames. While
-  // lightning lights the clouds, refresh every 3rd frame only (comfort: every-frame refreshes caused
-  // frame-time spikes, i.e. stutter, exactly during flashes), plus once when the flash has ended so
-  // the reflections do not keep a lit sky.
-  const flashSky = lighting.flashSky.value;
-  const envFlash = flashSky > 1e-3 || prevFlashSky > 1e-3;
-  const envFlashEnded = flashSky <= 1e-3 && prevFlashSky > 1e-3;
-  const envDue = envFlash ? frameNo % 3 === 0 : Q.envEvery <= 1 || frameNo % Q.envEvery === 0;
-  if (envDue || envFlashEnded) env.update(renderer, camera.position);
-  prevFlashSky = flashSky;
-  renderer.setRenderTarget(post.hdr);
-  renderer.setClearColor(0x000000, 1);
-  renderer.clear(true, true, true);
-  postOpts.flash = lightning.flashLevel;
-  postOpts.rain = rain.intensity;
-  postOpts.focus = rig.focusDistance;
-  // A frozen frame freezes the camera too (gain loop, lens drops, motion blur).
-  const postDt = debug.paused ? 0 : realDt;
-  if (Q.shadowEvery <= 1 || frameNo % Q.shadowEvery === 0 || shadowDirty) {
-    renderer.shadowMap.needsUpdate = true;
-    shadowDirty = false;
-  } else {
-    // Lamps and casters move together: the old map stays valid in light space.
-    for (const li of shadowLights) li.shadow.updateMatrices(li);
-  }
-  // Opaque world -> motion blur + depth of field -> depth-less FX on top -> bloom/exposure/lens.
-  camera.layers.set(0);
-  renderer.render(scene, camera);
-  post.renderPre(postDt, camera, postOpts);
-  camera.layers.set(FX_LAYER);
-  renderer.setRenderTarget(post.hdr);
-  renderer.render(scene, camera);
-  camera.layers.set(0);
-  post.render(postDt, camera, postOpts);
+  // Render (a frozen frame freezes the camera too: gain loop, lens drops, motion blur)
+  draw(now, debug.paused ? 0 : realDt);
   gpuTimer.end();
-  if (!firstFrameDone) {
-    firstFrameDone = true;
-    performance.mark('storm-first-frame');
-  }
 
   // Sound & HUD
   audioParams.rain = rain.intensity;
@@ -869,14 +1152,38 @@ function frame(now: number): void {
   audioParams.cameraHeight = camera.position.y - cpu.heightAt(camera.position.x, camera.position.z);
   audioParams.cameraDistance = rig.distance * 1.25; // audio tuned for ~38 m at the old 32 deg lens
   const ma = encounters.monsterAudio;
-  audio.setMonster(ma.roar, ma.crash, ma.bearing);
+  audio.setMonster(testRun ? 0 : ma.roar, testRun ? 0 : ma.crash, ma.bearing);
   audio.update(realDt, audioParams);
   hudState.speed = physics.speed;
   hudState.heading = Math.atan2(fwd.x, fwd.z);
   hudState.throttle = input.throttle;
   hudState.rudder = input.rudder;
   hud.update(realDt, hudState);
-  updatePassageUi(realDt, hudState.heading);
+  if (!testRun) updatePassageUi(realDt, hudState.heading);
+}
+
+/** Every pass of a frame, from the sky's reflections to the canvas. */
+function draw(now: number, postDt: number): void {
+  // Sky cubemap and reflections: a small job at a time, before the HDR target is bound.
+  if (effects.refresh) env.step(renderer, now, camera.position, lighting.flashSky.value);
+  boat.syncShadows(renderer);
+  renderer.setRenderTarget(post.hdr);
+  renderer.setClearColor(0x000000, 1);
+  renderer.clear(true, true, true);
+  postOpts.flash = lightning.flashLevel;
+  postOpts.rain = rain.intensity;
+  postOpts.focus = rig.focusDistance;
+  // Opaque world -> motion blur + depth of field -> depth-less FX on top -> lamp glow -> bloom/exposure/lens.
+  camera.layers.set(0);
+  renderer.render(scene, camera);
+  post.renderPre(postDt, camera, postOpts);
+  camera.layers.set(FX_LAYER);
+  renderer.setRenderTarget(post.hdr);
+  renderer.clear(true, false, false); // the backdrop repaints the colour: spares tile GPUs reading it back
+  renderer.render(scene, camera);
+  camera.layers.set(0);
+  post.glow.render(renderer, camera);
+  post.render(postDt, camera, postOpts);
 }
 
 /** Orders strip, compass ribbon, chart, radio, nightfall light (all self-throttled; no allocation). */
@@ -947,5 +1254,8 @@ function updatePassageUi(realDt: number, heading: number): void {
     applyDusk(duskShown);
   }
 }
+applySize();
+if (!fixedStep) compileFirst();
+if (params.has('perf')) void openPerf(false);
 performance.mark('storm-setup-done');
 requestAnimationFrame(frame);

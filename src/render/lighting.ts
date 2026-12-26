@@ -54,6 +54,13 @@ export const lighting = {
   floodCos: { value: new THREE.Vector2(-2, -1) },
   /** World -> boat-local transform, for the lantern's occlusion by the hull and wheelhouse. */
   boatInvL: { value: new THREE.Matrix4() },
+  /**
+   * Boat-local lamp positions and the lantern's second tap axis, derived from the values above by
+   * syncLampsLocal() once per frame (lanternVis / floodVis used to redo it on every call).
+   */
+  lanternPosL: { value: new THREE.Vector3(0, 6, 0) },
+  lanternTapL: { value: new THREE.Vector3(0, 0, -1) },
+  floodPosL: { value: new THREE.Vector3(0, 8, 0) },
   // Searchlight (spot light) on the wheelhouse roof.
   spotPos: { value: new THREE.Vector3(0, 7, 0) },
   spotDir: { value: new THREE.Vector3(0, -0.2, 1).normalize() },
@@ -72,6 +79,21 @@ export const lighting = {
 
 export type LightingUniforms = typeof lighting;
 
+const dirL = new THREE.Vector3();
+
+/**
+ * Refreshes lanternPosL / lanternTapL / floodPosL. Call after boatInvL, lanternPos, lanternDir and
+ * floodPos are set for the frame and before anything lit by them is drawn (LampHalos.update does).
+ */
+export function syncLampsLocal(): void {
+  const m = lighting.boatInvL.value;
+  lighting.lanternPosL.value.copy(lighting.lanternPos.value).applyMatrix4(m);
+  lighting.floodPosL.value.copy(lighting.floodPos.value).applyMatrix4(m);
+  // normalize(cross(+X, aim) + (0, 1e-4, 0)): the lantern glass's axis across the boat's X.
+  dirL.copy(lighting.lanternDir.value).transformDirection(m);
+  lighting.lanternTapL.value.set(0, 1e-4 - dirL.z, dirL.y).normalize();
+}
+
 /** GLSL declarations and helpers matching `lighting`. Include in GLSL3 ShaderMaterials. */
 export const LIGHTING_GLSL = /* glsl */ `
 uniform float time;
@@ -86,6 +108,9 @@ uniform float flashSky;
 uniform vec3 lanternPos;
 uniform vec3 lanternColor;
 uniform mat4 boatInvL;
+uniform vec3 lanternPosL; // boat-local lantern, its second tap axis and the mast flood (syncLampsLocal)
+uniform vec3 lanternTapL;
+uniform vec3 floodPosL;
 uniform vec3 lanternDir;
 uniform vec2 lanternCos;
 uniform vec3 floodPos;
@@ -135,28 +160,23 @@ float lanternVis1(vec3 a, vec3 b) {
 // boiled in the lantern pool). Works in vertex and fragment shaders alike.
 float lanternVis(vec3 p) {
   vec3 a = (boatInvL * vec4(p, 1.0)).xyz;
-  vec3 b = (boatInvL * vec4(lanternPos, 1.0)).xyz;
-  vec3 dl = normalize(mat3(boatInvL) * lanternDir);
-  vec3 gu = normalize(cross(vec3(1.0, 0.0, 0.0), dl) + vec3(0.0, 1e-4, 0.0));
   vec3 hp = fract(a * vec3(0.1031, 0.1030, 0.0973) * 37.0);
   hp += dot(hp, hp.yzx + 33.33);
   float ang = 6.2831853 * fract((hp.x + hp.y) * hp.z);
-  float v = 0.0;
-  for (int k = 0; k < 4; k++) {
-    float ph = ang + 1.5707963 * float(k);
-    vec3 o = vec3(0.2 * cos(ph), 0.0, 0.0) + gu * (0.14 * sin(ph));
-    v += lanternVis1(a, b + o);
-  }
+  // The taps are a quarter turn apart: one sine and cosine, swapped round, place all four.
+  float cs = cos(ang), sn = sin(ang);
+  vec3 ox = vec3(0.2, 0.0, 0.0), oy = lanternTapL * 0.14;
+  float v = lanternVis1(a, lanternPosL + ox * cs + oy * sn) + lanternVis1(a, lanternPosL - ox * sn + oy * cs)
+          + lanternVis1(a, lanternPosL - ox * cs - oy * sn) + lanternVis1(a, lanternPosL + ox * sn - oy * cs);
   return v * 0.25;
 }
 
 // Mast flood: hidden only by the hull below deck and the bulwarks (it is above everything else).
 float floodVis(vec3 p) {
   vec3 a = (boatInvL * vec4(p, 1.0)).xyz;
-  vec3 b = (boatInvL * vec4(floodPos, 1.0)).xyz;
-  if (segHitsBox(a, b, vec3(-2.3, -2.0, -7.0), vec3(2.3, 0.88, 7.4))) return 0.0;
-  if (segHitsBox(a, b, vec3(2.08, 0.88, -7.0), vec3(2.4, 1.95, 7.4))) return 0.0;
-  if (segHitsBox(a, b, vec3(-2.4, 0.88, -7.0), vec3(-2.08, 1.95, 7.4))) return 0.0;
+  if (segHitsBox(a, floodPosL, vec3(-2.3, -2.0, -7.0), vec3(2.3, 0.88, 7.4))) return 0.0;
+  if (segHitsBox(a, floodPosL, vec3(2.08, 0.88, -7.0), vec3(2.4, 1.95, 7.4))) return 0.0;
+  if (segHitsBox(a, floodPosL, vec3(-2.4, 0.88, -7.0), vec3(-2.08, 1.95, 7.4))) return 0.0;
   return 1.0;
 }
 
@@ -176,6 +196,7 @@ vec3 lanternLight(vec3 p, out vec3 L) {
   vec3 d = lanternPos - p;
   float dist2 = dot(d, d);
   L = d * inversesqrt(dist2);
+  if (dot(lanternColor, vec3(1.0)) <= 0.0) return vec3(0.0);
   // Floodlight cone (a shaded deck lamp) with a little spill outside it.
   float cone = 0.035 + 0.965 * smoothstep(lanternCos.x, lanternCos.y, dot(-L, lanternDir));
   return lanternColor * cone * lanternVis(p) / (dist2 + 0.25);

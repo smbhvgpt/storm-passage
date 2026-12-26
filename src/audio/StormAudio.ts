@@ -6,6 +6,9 @@
  * through a fixed node graph whose parameters `update()` steers. Only one-shot events (slams,
  * nearby wave crashes, green-water onsets, thunder) create nodes, a few per event.
  *
+ * That is a few million samples of synthesis, so it runs in short slices: `prepare()` spreads it over
+ * the title card, and `start()` finishes whatever is left.
+ *
  * The graph can be built on any BaseAudioContext (`attachContext`), which is how the offline
  * harness (since removed) rendered and analysed it.
  *
@@ -83,22 +86,38 @@ class OU {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Buffer synthesis (runs once at start-up)
+// Buffer synthesis (runs once at start-up, in slices)
 // ---------------------------------------------------------------------------------------------
+
+/** Work that pauses every so often (`yield`) so its caller can stop at a deadline. */
+type Slices<T> = Generator<void, T, void>;
+/** Samples per slice: simple filters, and loops with several exp/cos per sample. */
+const CHUNK = 16384;
+const CHUNK_HEAVY = 4096;
 
 type NoiseColour = 'white' | 'pink' | 'brown';
 
-function normaliseRms(d: Float32Array, rms: number): void {
+function* normaliseRms(d: Float32Array, rms: number): Slices<void> {
+  const n = d.length;
   let mean = 0;
-  for (let i = 0; i < d.length; i++) mean += d[i];
-  mean /= d.length;
-  let e = 0;
-  for (let i = 0; i < d.length; i++) {
-    d[i] -= mean;
-    e += d[i] * d[i];
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) mean += d[i];
+    yield;
   }
-  const k = rms / Math.sqrt(e / d.length + 1e-20);
-  for (let i = 0; i < d.length; i++) d[i] *= k;
+  mean /= n;
+  let e = 0;
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) {
+      d[i] -= mean;
+      e += d[i] * d[i];
+    }
+    yield;
+  }
+  const k = rms / Math.sqrt(e / n + 1e-20);
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) d[i] *= k;
+    yield;
+  }
 }
 
 function normalisePeak(d: Float32Array, peak: number): void {
@@ -109,7 +128,7 @@ function normalisePeak(d: Float32Array, peak: number): void {
 }
 
 /** Seamlessly looping stereo noise (RMS 0.25 per channel; equal-power crossfade at the seam). */
-function makeNoise(ctx: BaseAudioContext, seconds: number, colour: NoiseColour, rng: Rng): AudioBuffer {
+function* makeNoise(ctx: BaseAudioContext, seconds: number, colour: NoiseColour, rng: Rng): Slices<AudioBuffer> {
   const sr = ctx.sampleRate;
   const n = Math.floor(seconds * sr);
   const fade = Math.floor(0.3 * sr);
@@ -117,32 +136,36 @@ function makeNoise(ctx: BaseAudioContext, seconds: number, colour: NoiseColour, 
   const tmp = new Float32Array(n + fade);
   for (let ch = 0; ch < 2; ch++) {
     let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, br = 0;
-    for (let i = 0; i < tmp.length; i++) {
-      const w = rng.bi();
-      if (colour === 'white') tmp[i] = w;
-      else if (colour === 'pink') {
-        // Paul Kellet's refined pink filter.
-        b0 = 0.99886 * b0 + w * 0.0555179;
-        b1 = 0.99332 * b1 + w * 0.0750759;
-        b2 = 0.969 * b2 + w * 0.153852;
-        b3 = 0.8665 * b3 + w * 0.3104856;
-        b4 = 0.55 * b4 + w * 0.5329522;
-        b5 = -0.7616 * b5 - w * 0.016898;
-        tmp[i] = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
-        b6 = w * 0.115926;
-      } else {
-        // Leaky integrator: -6 dB/oct above ~20 Hz, flat below (no DC wander).
-        br = br * 0.9973 + w * 0.05;
-        tmp[i] = br;
+    for (let i = 0; i < tmp.length; ) {
+      for (const end = Math.min(tmp.length, i + CHUNK); i < end; i++) {
+        const w = rng.bi();
+        if (colour === 'white') tmp[i] = w;
+        else if (colour === 'pink') {
+          // Paul Kellet's refined pink filter.
+          b0 = 0.99886 * b0 + w * 0.0555179;
+          b1 = 0.99332 * b1 + w * 0.0750759;
+          b2 = 0.969 * b2 + w * 0.153852;
+          b3 = 0.8665 * b3 + w * 0.3104856;
+          b4 = 0.55 * b4 + w * 0.5329522;
+          b5 = -0.7616 * b5 - w * 0.016898;
+          tmp[i] = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+          b6 = w * 0.115926;
+        } else {
+          // Leaky integrator: -6 dB/oct above ~20 Hz, flat below (no DC wander).
+          br = br * 0.9973 + w * 0.05;
+          tmp[i] = br;
+        }
       }
+      yield;
     }
-    normaliseRms(tmp, 0.25);
+    yield* normaliseRms(tmp, 0.25);
     const out = buf.getChannelData(ch);
-    for (let i = fade; i < n; i++) out[i] = tmp[i];
+    out.set(tmp.subarray(fade, n), fade);
     for (let i = 0; i < fade; i++) {
       const w = (i / fade) * Math.PI * 0.5;
       out[i] = tmp[i] * Math.sin(w) + tmp[n + i] * Math.cos(w);
     }
+    yield;
   }
   return buf;
 }
@@ -151,7 +174,7 @@ function makeNoise(ctx: BaseAudioContext, seconds: number, colour: NoiseColour, 
  * Looping stereo bed of individual rain drops. `plink`: drops on steel (deck/wheelhouse roof,
  * ringing 1.4–4.5 kHz); otherwise short splats (noisy clicks 1.5–8 kHz). Drops wrap at the seam.
  */
-function makeDrops(ctx: BaseAudioContext, seconds: number, rate: number, plink: boolean, rng: Rng): AudioBuffer {
+function* makeDrops(ctx: BaseAudioContext, seconds: number, rate: number, plink: boolean, rng: Rng): Slices<AudioBuffer> {
   const sr = ctx.sampleRate;
   const n = Math.floor(seconds * sr);
   const buf = ctx.createBuffer(2, n, sr);
@@ -199,14 +222,21 @@ function makeDrops(ctx: BaseAudioContext, seconds: number, rate: number, plink: 
       L[idx] += v * gl;
       R[idx] += v * gr;
     }
+    if (k % 16 === 15) yield;
   }
   // Same normalisation on both channels (keeps the stereo image).
   let m = 0;
-  for (let i = 0; i < n; i++) m = Math.max(m, Math.abs(L[i]), Math.abs(R[i]));
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) m = Math.max(m, Math.abs(L[i]), Math.abs(R[i]));
+    yield;
+  }
   const k = 0.9 / (m + 1e-9);
-  for (let i = 0; i < n; i++) {
-    L[i] *= k;
-    R[i] *= k;
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) {
+      L[i] *= k;
+      R[i] *= k;
+    }
+    yield;
   }
   return buf;
 }
@@ -218,7 +248,7 @@ const ENGINE_REF_RPM = 1200;
  * 40 whole cycles so the loop is seamless. Cylinder-to-cylinder imbalance gives the half-order
  * "lope"; per-firing jitter, combustion knock and mechanical noise keep it from sounding tonal.
  */
-function makeEngine(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
+function* makeEngine(ctx: BaseAudioContext, rng: Rng): Slices<AudioBuffer> {
   const sr = ctx.sampleRate;
   const cycleLen = Math.round((sr * 120) / ENGINE_REF_RPM);
   const cycles = 40;
@@ -245,14 +275,18 @@ function makeEngine(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
         d[idx] += v;
       }
     }
+    yield;
   }
-  for (let i = 0; i < n; i++) d[i] += 0.025 * rng.bi();
-  normaliseRms(d, 0.25);
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) d[i] += 0.025 * rng.bi();
+    yield;
+  }
+  yield* normaliseRms(d, 0.25);
   return buf;
 }
 
 /** Deep hull thump: noise-excited, pitch-dropping low resonances plus an impact click. Mono, peak 1. */
-function makeThump(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
+function* makeThump(ctx: BaseAudioContext, rng: Rng): Slices<AudioBuffer> {
   const sr = ctx.sampleRate;
   const n = Math.floor(1.2 * sr);
   const buf = ctx.createBuffer(1, n, sr);
@@ -266,26 +300,33 @@ function makeThump(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
   let y1 = 0, y2 = 0, z1 = 0, z2 = 0, rough = 0;
   const r0 = Math.exp(-1 / (tau0 * sr));
   const r1 = Math.exp(-1 / (tau1 * sr));
-  for (let i = 0; i < n; i++) {
-    const t = i / sr;
-    const x = rng.bi() * Math.exp(-t / 0.006);
-    const fa = f0 * (1 + 0.55 * Math.exp(-t / 0.045));
-    const fb = f1 * (1 + 0.3 * Math.exp(-t / 0.03));
-    const y = x + 2 * r0 * Math.cos((TAU * fa) / sr) * y1 - r0 * r0 * y2;
-    y2 = y1;
-    y1 = y;
-    const z = x + 2 * r1 * Math.cos((TAU * fb) / sr) * z1 - r1 * r1 * z2;
-    z2 = z1;
-    z1 = z;
-    rough += (rng.bi() - rough) * 0.004;
-    a[i] = y * (1 + 2.5 * rough);
-    b[i] = z;
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK_HEAVY); i < end; i++) {
+      const t = i / sr;
+      const x = rng.bi() * Math.exp(-t / 0.006);
+      const fa = f0 * (1 + 0.55 * Math.exp(-t / 0.045));
+      const fb = f1 * (1 + 0.3 * Math.exp(-t / 0.03));
+      const y = x + 2 * r0 * Math.cos((TAU * fa) / sr) * y1 - r0 * r0 * y2;
+      y2 = y1;
+      y1 = y;
+      const z = x + 2 * r1 * Math.cos((TAU * fb) / sr) * z1 - r1 * r1 * z2;
+      z2 = z1;
+      z1 = z;
+      rough += (rng.bi() - rough) * 0.004;
+      a[i] = y * (1 + 2.5 * rough);
+      b[i] = z;
+    }
+    yield;
   }
   normalisePeak(a, 1);
   normalisePeak(b, 1);
-  for (let i = 0; i < n; i++) {
-    const t = i / sr;
-    d[i] = a[i] + 0.45 * b[i] + 0.4 * rng.bi() * Math.exp(-t / 0.0025);
+  yield;
+  for (let i = 0; i < n; ) {
+    for (const end = Math.min(n, i + CHUNK); i < end; i++) {
+      const t = i / sr;
+      d[i] = a[i] + 0.45 * b[i] + 0.4 * rng.bi() * Math.exp(-t / 0.0025);
+    }
+    yield;
   }
   const fadeN = Math.floor(0.05 * sr);
   for (let i = 0; i < fadeN; i++) d[n - 1 - i] *= i / fadeN;
@@ -311,7 +352,7 @@ function makeHullExcite(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
  * Outdoor storm "space": sparse early reflections (sea surface, hull) and a diffuse tail that
  * darkens as it decays (RT60 ≈ 2 s). Stereo-decorrelated.
  */
-function makeImpulse(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
+function* makeImpulse(ctx: BaseAudioContext, rng: Rng): Slices<AudioBuffer> {
   const sr = ctx.sampleRate;
   // Comfort: RT60 ~2 s (decay 0.3 s) and a dark start (2.5 kHz) so events don't smear or hiss.
   const n = Math.floor(2.6 * sr);
@@ -319,13 +360,16 @@ function makeImpulse(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
   for (let ch = 0; ch < 2; ch++) {
     const d = buf.getChannelData(ch);
     let lp = 0;
-    for (let i = 0; i < n; i++) {
-      const t = i / sr;
-      const env = Math.exp(-t / 0.3) * Math.min(1, t / 0.012);
-      const fc = 2500 * Math.exp(-t / 0.8) + 220;
-      const k = 1 - Math.exp((-TAU * fc) / sr);
-      lp += k * (rng.bi() - lp);
-      d[i] = lp * env * (0.6 + 2.4 * Math.sqrt(1 / (1 + fc / 600)));
+    for (let i = 0; i < n; ) {
+      for (const end = Math.min(n, i + CHUNK_HEAVY); i < end; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t / 0.3) * Math.min(1, t / 0.012);
+        const fc = 2500 * Math.exp(-t / 0.8) + 220;
+        const k = 1 - Math.exp((-TAU * fc) / sr);
+        lp += k * (rng.bi() - lp);
+        d[i] = lp * env * (0.6 + 2.4 * Math.sqrt(1 / (1 + fc / 600)));
+      }
+      yield;
     }
     for (let e = 0; e < 9; e++) {
       const t0 = rng.range(0.008, 0.14);
@@ -335,8 +379,41 @@ function makeImpulse(ctx: BaseAudioContext, rng: Rng): AudioBuffer {
     }
     const fadeN = Math.floor(0.2 * sr);
     for (let i = 0; i < fadeN; i++) d[n - 1 - i] *= i / fadeN;
+    yield;
   }
   return buf;
+}
+
+/** Everything the graph is built from that takes real time to make. */
+interface Sources {
+  white: AudioBuffer;
+  pink: AudioBuffer;
+  brown: AudioBuffer;
+  dropsFine: AudioBuffer;
+  dropsPlink: AudioBuffer;
+  engine: AudioBuffer;
+  thumps: AudioBuffer[];
+  hullExcite: AudioBuffer;
+  /** Reverb with its impulse loaded (setting the buffer transforms the whole impulse at once). */
+  reverb: ConvolverNode;
+}
+
+function* makeSources(ctx: BaseAudioContext, rng: Rng): Slices<Sources> {
+  const white = yield* makeNoise(ctx, 7.3, 'white', rng);
+  const pink = yield* makeNoise(ctx, 9.1, 'pink', rng);
+  const brown = yield* makeNoise(ctx, 11.7, 'brown', rng);
+  // Comfort: long, mutually prime loop lengths so no drop pattern audibly repeats.
+  const dropsFine = yield* makeDrops(ctx, 17.3, 260, false, rng);
+  const dropsPlink = yield* makeDrops(ctx, 19.7, 30, true, rng);
+  const engine = yield* makeEngine(ctx, rng);
+  const thumps = [yield* makeThump(ctx, rng), yield* makeThump(ctx, rng), yield* makeThump(ctx, rng)];
+  const hullExcite = makeHullExcite(ctx, rng);
+  yield;
+  const impulse = yield* makeImpulse(ctx, rng);
+  const reverb = ctx.createConvolver();
+  reverb.normalize = true;
+  reverb.buffer = impulse;
+  return { white, pink, brown, dropsFine, dropsPlink, engine, thumps, hullExcite, reverb };
 }
 
 /** Close lightning: tearing leader crackle, the main crack, then sparse crackle. Mono, peak 1. */
@@ -542,6 +619,9 @@ export class StormAudio {
   private ctx: AudioContext | null = null;
   private g: Graph | null = null;
   private starting: Promise<void> | null = null;
+  /** Buffers for `ctx`, finished or still being made (prepare); both null once the graph has them. */
+  private sources: Sources | null = null;
+  private making: Slices<Sources> | null = null;
   private muted = false;
   private readonly rng = new Rng(0x5eed1234 ^ Math.floor(Math.random() * 0x7fffffff));
 
@@ -583,28 +663,68 @@ export class StormAudio {
     for (let i = 0; i < 24; i++) this.slots.push({ panner: null, bearing: 0, width: 1, end: 0 });
   }
 
-  /** The live AudioContext (null until start()). */
+  /** The live AudioContext (null until prepare() or start(); suspended until start()). */
   get context(): AudioContext | null {
     return this.ctx;
   }
 
-  /** Creates/resumes the AudioContext. Call from a user gesture; safe to call repeatedly. */
-  start(): Promise<void> {
+  private createContext(): AudioContext | null {
     if (!this.ctx) {
       const w = window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
       const AC = w.AudioContext ?? w.webkitAudioContext;
-      if (!AC) return Promise.resolve();
-      this.ctx = new AC({ latencyHint: 'interactive' });
-      this.attachContext(this.ctx);
+      if (AC) this.ctx = new AC({ latencyHint: 'interactive' });
+    }
+    return this.ctx;
+  }
+
+  /**
+   * Optional, before start(): builds the next slice of the sound buffers, so that taking the helm does
+   * not freeze while they are made. Works until `deadlineMs` (on the performance.now() clock) and
+   * always does at least one small piece. Makes no sound and needs no user gesture (the context is only
+   * created here, for its sample rate; start() resumes it). Returns true when there is nothing left.
+   */
+  prepare(deadlineMs: number): boolean {
+    if (this.g || this.sources) return true;
+    try {
+      const ctx = this.createContext();
+      if (!ctx) return true;
+      // Browsers that allow autoplay start a new context by themselves: keep it asleep until start().
+      if (ctx.state === 'running') void ctx.suspend();
+      return this.makeUntil(ctx, deadlineMs) !== null;
+    } catch {
+      this.making = null;
+      return true; // e.g. no audio device: leave it all to start()
+    }
+  }
+
+  /** Runs the buffer synthesis until the deadline; the finished set, or null if it is not done yet. */
+  private makeUntil(ctx: BaseAudioContext, deadlineMs: number): Sources | null {
+    if (!this.sources) {
+      this.making ??= makeSources(ctx, this.rng);
+      do {
+        const step = this.making.next();
+        if (step.done) {
+          this.sources = step.value;
+          this.making = null;
+          break;
+        }
+      } while (performance.now() < deadlineMs);
+    }
+    return this.sources;
+  }
+
+  /** Creates/resumes the AudioContext. Call from a user gesture; safe to call repeatedly. */
+  start(): Promise<void> {
+    const ctx = this.createContext();
+    if (!ctx) return Promise.resolve();
+    if (!this.g) {
+      this.attachContext(ctx);
       // A hidden tab stops update(), which drives every decay: pause the sound with it.
       document.addEventListener('visibilitychange', () => {
-        if (!this.ctx) return;
-        if (document.hidden) void this.ctx.suspend();
-        else void this.ctx.resume();
+        if (document.hidden) void ctx.suspend();
+        else void ctx.resume();
       });
-    }
-    const ctx = this.ctx;
-    if (ctx.state === 'running') return Promise.resolve();
+    } else if (ctx.state === 'running') return Promise.resolve();
     if (!this.starting) {
       this.starting = ctx.resume().finally(() => {
         this.starting = null;
@@ -666,17 +786,11 @@ export class StormAudio {
       return s;
     };
 
-    // --- Buffers
-    const white = makeNoise(ctx, 7.3, 'white', rng);
-    const pink = makeNoise(ctx, 9.1, 'pink', rng);
-    const brown = makeNoise(ctx, 11.7, 'brown', rng);
-    // Comfort: long, mutually prime loop lengths so no drop pattern audibly repeats.
-    const dropsFine = makeDrops(ctx, 17.3, 260, false, rng);
-    const dropsPlink = makeDrops(ctx, 19.7, 30, true, rng);
-    const engineBuf = makeEngine(ctx, rng);
-    const thumps = [makeThump(ctx, rng), makeThump(ctx, rng), makeThump(ctx, rng)];
-    const hullExcite = makeHullExcite(ctx, rng);
-    const ir = makeImpulse(ctx, rng);
+    // --- Buffers (whatever prepare() has not made yet is made now)
+    if (ctx !== this.ctx) this.sources = this.making = null; // prepared for the live context's sample rate
+    const src = this.makeUntil(ctx, Infinity)!;
+    this.sources = null;
+    const { white, pink, brown, dropsFine, dropsPlink, thumps, hullExcite } = src;
 
     // --- Master: mix -> EQ (HP 30 Hz, -3.5 dB shelf at 5 kHz, LP 12 kHz) -> glue compressor ->
     // limiter -> soft clip (-1 dBFS ceiling) -> mute -> out
@@ -709,9 +823,7 @@ export class StormAudio {
     const mix = gain(K.master, masterHP);
 
     // Reverb
-    const conv = ctx.createConvolver();
-    conv.normalize = true;
-    conv.buffer = ir;
+    const conv = src.reverb;
     const revSend = gain(1, conv);
     conv.connect(gain(K.reverbReturn, mix));
     // Pre-reverb lowpass on the send keeps the tail from hissing.
@@ -781,7 +893,7 @@ export class StormAudio {
     const engBox = biquad('peaking', 115, 1.1, engGain, 5);
     const engLP = biquad('lowpass', 320, 0.9, engBox);
     const engHP = biquad('highpass', 20, 0.7, engLP);
-    const engSrc = loop(engineBuf, engHP, 750 / ENGINE_REF_RPM);
+    const engSrc = loop(src.engine, engHP, 750 / ENGINE_REF_RPM);
     const clatterGain = gain(0, buses.engine);
     engSrc.connect(biquad('bandpass', 1700, 1.0, clatterGain));
     const engRumbleGain = gain(0, buses.engine);
