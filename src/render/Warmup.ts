@@ -55,7 +55,8 @@ export class Warmup {
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
       if (!m.isMesh || (!m.frustumCulled && drawn(m))) return; // the latter is in every frame anyway
-      let fresh = false;
+      let fresh = !seen.has(m.geometry.uuid); // its vertex buffers are uploaded now too
+      seen.add(m.geometry.uuid);
       for (const mat of Array.isArray(m.material) ? m.material : [m.material]) {
         const key = `${mat.uuid}${(m as THREE.InstancedMesh).isInstancedMesh ? 'i' : ''}`;
         if (!seen.has(key)) fresh = true;

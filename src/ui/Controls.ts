@@ -64,8 +64,11 @@ export class Controls {
   /** Forget held keys (call when the helm locks or unlocks, so no key-up is needed to release one). */
   clearKeys(): void {
     this.keys.clear();
+    this.tapped.clear();
   }
   private keys = new Set<string>();
+  /** Keys pressed since the last update(): a tap shorter than a frame still counts for one. */
+  private tapped = new Set<string>();
   private detent = 0;
   private lastT = -1;
   /** The start card (fixed, full-screen). */
@@ -125,6 +128,7 @@ export class Controls {
       if (k.startsWith('arrow') || k === 'space') e.preventDefault();
       if (!this.keys.has(k)) this.onPress(k);
       this.keys.add(k);
+      this.tapped.add(k);
     });
     window.addEventListener('keyup', (e) => this.keys.delete(name(e)));
     window.addEventListener('blur', () => this.keys.clear());
@@ -196,14 +200,19 @@ export class Controls {
       this.nudge(rate * THROTTLE_RATE * dt);
     }
 
-    const a = this.keys.has('a') || this.keys.has('arrowleft');
-    const d = this.keys.has('d') || this.keys.has('arrowright');
+    const a = this.down('a') || this.down('arrowleft');
+    const d = this.down('d') || this.down('arrowright');
+    this.tapped.clear();
     let want = (a ? 1 : 0) - (d ? 1 : 0);
     if (want === 0) want = this.touchRudder;
     if (this.locked) want = 0;
     const r = this.helm.rudder;
     const maxStep = (Math.abs(want) < Math.abs(r) || want * r < 0 ? RUDDER_RETURN : RUDDER_RATE) * dt;
     this.helm.rudder = r + Math.max(-maxStep, Math.min(maxStep, want - r));
+  }
+
+  private down(k: string): boolean {
+    return this.keys.has(k) || this.tapped.has(k);
   }
 
   /** Lever position as the old telegraph steps (-2..4), for compatibility. */

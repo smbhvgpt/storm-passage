@@ -46,6 +46,9 @@
   body.nohud .hud { display: none; }
   .helm { transition: opacity 0.8s; }
   body:not(.at-helm) .helm { opacity: 0; }
+  /* Helm taken before the first frame is ready (shaders still compiling): say so instead of a black screen. */
+  body.at-helm:not(.drawn)::before { content: 'Raising the storm'; position: fixed; inset: 0; display: grid; place-items: center;
+    font: 500 11px ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.3em; text-transform: uppercase; color: rgba(225,230,233,0.7); }
   /* Phones/tablets (and narrow windows): the stick owns the lower left; readout goes top centre. */
   @media (max-width: 520px) { .helm { gap: 10px; } .helm span { min-width: 6.5em; } .helm-thr span { min-width: 0; } }
   @media (max-width: 760px) { .hud-text { left: 50% !important; transform: translateX(-50%); bottom: auto !important; top: calc(16px + env(safe-area-inset-top)); gap: 16px; white-space: nowrap; } }

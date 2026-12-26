@@ -922,6 +922,7 @@ function frame(now: number): void {
   if (!firstFrameDone) {
     firstFrameDone = true;
     performance.mark('storm-first-frame');
+    document.body.classList.add('drawn');
   }
   perf?.frame(now);
   // Left-over preparations, a little per frame. The timing of these frames says nothing.
