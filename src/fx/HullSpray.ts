@@ -60,6 +60,10 @@ const DRIP_EDGES: [number, number, number, number][] = [
   [-1.4, 4.33, -6.72, 0], [-0.5, 4.33, -6.72, 0], [0.5, 4.33, -6.72, 0], [1.4, 4.33, -6.72, 0],
 ];
 
+/** Drip strength off those edges at rain 1 and with the roof just soaked (1 = 500 drops/s at each point). */
+const DRIP_RAIN = 0.012;
+const DRIP_SPRAY = 0.08;
+
 /**
  * The hull working the water: emits spray from waterline points on both topsides.
  *  - Run-up: where the sea rises past the hull faster than ~0.6 m/s (a wave hitting the side, or
@@ -86,9 +90,9 @@ export class HullSpray {
    * over the waterline points). Useful to boil the Wake side-wash collar: 0.22 + 0.4 * pound.
    */
   pound = 0;
-  /** Rain intensity 0..1 (set from rain.intensity): keeps the roof and gantry dripping. */
+  /** Rain intensity 0..1 (set from rain.intensity): sets how many drops fall off the roof and gantry. */
   rain = 0.85;
-  /** Recent wash over the superstructure (slams, green water); decays with ~4 s. */
+  /** 0..1: spray a hard sea has just thrown over the wheelhouse; it runs off within a second or two. */
   roofWet = 0;
   /** Rain-impact splash rate on the boat relative to the default (3000 drops/s at rain 1); 0 = off. */
   impactRate = 1;
@@ -261,14 +265,16 @@ export class HullSpray {
     // Rain, spray over the rail and the wash of every roll keep a skin of water moving on deck
     // between green-water events: the ports never quite stop running.
     this.deckWater = Math.max(this.deckWater, 0.12 * this.rain + 0.35 * this.pound);
+    // The roof is 3 m above the deck: only the hardest few slams a minute throw spray that high, and
+    // water on deck never gets there.
     for (const g of this.body.greenWater) this.roofWet += Math.min(1, g.amount * 2) * dt * 2;
-    for (const s of this.body.slams) if (s.strength > 0.5) this.roofWet += 0.6;
-    this.roofWet = Math.min(this.roofWet, 2) * Math.exp(-dt / 4);
+    for (const s of this.body.slams) if (s.strength > 0.8) this.roofWet += (s.strength - 0.8) * 1.5;
+    this.roofWet = Math.min(this.roofWet, 1) * Math.exp(-dt / 1.2);
 
-    // Water streaming off the roof edges, drip rails and gantry: steady drips in the rain, pouring
-    // strings after spray has gone over the house. The gale bends them aft through the flood.
-    const drip = (0.15 * this.rain + Math.min(1, this.roofWet + 0.5 * this.deckWater)) * k;
-    if (drip > 0.02) {
+    // Water off the roof edges, drip rails and gantry: a few separate drops in the rain, a short run
+    // of them after spray has gone over the house. The gale bends them aft through the flood.
+    const drip = (DRIP_RAIN * this.rain + DRIP_SPRAY * this.roofWet) * k;
+    if (drip > 0) {
       for (let j = 0; j < DRIP_EDGES.length; j++) {
         const de = DRIP_EDGES[j];
         const e = this.e.set(de[0], de[1], de[2]).applyMatrix4(M);
