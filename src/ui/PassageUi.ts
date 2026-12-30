@@ -1,26 +1,51 @@
 /**
- * Passage UI: the orders strip (top left, beside the gear), the orders block for the start card,
- * a one-time low-hull note, and the end card. Self-styled to match the HUD: small monospace type,
+ * Passage UI: the orders strip with the hull gauge (top left, beside the gear), the orders block for
+ * the start card, the hull alert (below the compass) and the end card. Self-styled to match the HUD: small monospace type,
  * muted colours on translucent dark glass, slow opacity fades only (no blinking, no movement when
  * the system asks for reduced motion). Text refreshes at 4 Hz and only when it changed.
  */
 import { formatBearing, formatDistance } from '../game/nav';
+import { HullWatch, type HullAlert } from '../game/HullWatch';
 import { formatClock, lightLabel, Passage, type Difficulty, type PassagePlan, type PassageResult } from '../game/Passage';
+import { isTodaysStorm, stormDateFor } from '../game/seed';
 
 const CSS = `
 .pz-strip { position: fixed; left: calc(60px + env(safe-area-inset-left)); top: calc(17px + env(safe-area-inset-top)); z-index: 5;
-  pointer-events: none; color: rgba(225,230,233,0.72); text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+  pointer-events: none; color: rgba(225,230,233,0.85); text-shadow: 0 1px 2px rgba(0,0,0,0.8);
   font: 500 11px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.1em;
   display: grid; gap: 6px; opacity: 0; transition: opacity 0.6s ease; max-width: calc(50vw - 150px); }
+/* The compass ribbon's dark glass, so the text reads over bright cloud and foam. */
+.pz-strip::before { content: ''; position: absolute; z-index: -1; inset: -8px -10px; border-radius: 4px;
+  background: rgba(8,11,14,0.42); border: 1px solid rgba(225,230,233,0.1); }
 body.touch .pz-strip { left: calc(68px + env(safe-area-inset-left)); top: calc(20px + env(safe-area-inset-top)); }
 .pz-strip.shown { opacity: 1; }
 body.nohud .pz-strip { display: none; }
-.pz-strip .pz-dest { color: rgba(242,244,245,0.82); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pz-strip .pz-dest { color: rgba(242,244,245,0.92); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pz-strip > div { min-width: 0; }
-.pz-strip .pz-line { color: rgba(225,230,233,0.6); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pz-strip .pz-warn { color: rgba(232,181,106,0.85); font-size: 10px; letter-spacing: 0.06em; line-height: 1.4; white-space: normal;
-  max-width: 260px; opacity: 0; transition: opacity 1.2s ease; }
-.pz-strip .pz-warn.shown { opacity: 1; }
+.pz-strip .pz-line { color: rgba(225,230,233,0.75); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Hull gauge: pale while sound, amber below 60%, red below 30%. A loss lights it once, softly. */
+.pz-hull { --c: 214,222,226; display: flex; align-items: center; gap: 8px; font-size: 11px; color: rgb(var(--c)); white-space: nowrap;
+  transition: color 1.2s ease; }
+.pz-hull.mid { --c: 240,186,100; }
+.pz-hull.low { --c: 240,112,84; }
+.pz-hull .pz-h-track { width: 84px; height: 6px; border-radius: 3px; overflow: hidden; background: rgba(225,230,233,0.18); }
+.pz-hull .pz-h-track i { display: block; height: 100%; border-radius: 3px; background: rgb(var(--c)); transform-origin: 0 50%;
+  transition: transform 0.6s ease, background 1.2s ease; }
+.pz-hull .pz-h-track { box-shadow: 0 0 0 0 rgba(var(--c),0); transition: box-shadow 1.4s ease; }
+.pz-hull.hit .pz-h-track { box-shadow: 0 0 9px 3px rgba(var(--c),0.75); transition-duration: 0.12s; }
+
+/* Hull alert: what just cost hull, how much, and what to do. */
+.pz-alert { position: fixed; left: 50%; top: calc(84px + env(safe-area-inset-top)); transform: translateX(-50%); z-index: 5; pointer-events: none;
+  box-sizing: border-box; width: max-content; max-width: calc(100vw - 32px); padding: 9px 14px; display: grid; gap: 6px; justify-items: center; text-align: center;
+  border-radius: 5px; background: rgba(8,11,14,0.66); border: 1px solid rgba(240,186,100,0.35); color: #f2f4f5;
+  font: 500 12.5px/1.25 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.06em; opacity: 0; transition: opacity 0.9s ease; }
+.pz-alert.shown { opacity: 1; transition-duration: 0.2s; }
+.pz-alert b { font-weight: 600; color: rgb(240,186,100); margin-left: 0.7em; white-space: nowrap; }
+.pz-alert.low { border-color: rgba(240,112,84,0.5); }
+.pz-alert.low b { color: rgb(244,124,96); }
+.pz-alert div + div { font-size: 11.5px; color: rgba(225,230,233,0.86); }
+.pz-alert div:empty { display: none; }
+body.nohud .pz-alert { display: none; }
 @media (max-width: 760px) { .pz-strip { max-width: 44vw; } }
 
 .pz-orders { margin-top: 16px; display: grid; gap: 5px; max-width: min(560px, 88vw); letter-spacing: 0.08em; }
@@ -45,7 +70,8 @@ body.nohud .pz-strip { display: none; }
 .pz-sub { color: #e8b56a; font-size: 11px; }
 .pz-end.fail .pz-sub { color: rgba(170,196,214,0.85); }
 .pz-stats { display: grid; gap: 4px; color: rgba(225,230,233,0.68); font-size: 10.5px; }
-.pz-stats .pz-k { color: rgba(225,230,233,0.4); display: inline-block; min-width: 7.5em; }
+.pz-stats > div { display: grid; grid-template-columns: 7.5em 1fr; }
+.pz-stats .pz-k { color: rgba(225,230,233,0.4); }
 .pz-hullbar { display: inline-block; vertical-align: middle; width: 110px; height: 4px; margin-right: 8px; border-radius: 2px;
   background: rgba(225,230,233,0.12); overflow: hidden; }
 .pz-hullbar i { display: block; height: 100%; background: rgba(232,181,106,0.7); transform-origin: 0 50%; }
@@ -58,6 +84,7 @@ body.nohud .pz-strip { display: none; }
 .pz-btns .pz-primary { border-color: rgba(232,181,106,0.6); background: rgba(232,181,106,0.12); color: #f2f4f5; }
 .pz-btns .pz-primary:hover, .pz-btns .pz-primary:focus-visible { background: rgba(232,181,106,0.22); }
 .pz-note { color: rgba(225,230,233,0.35); font-size: 9.5px; letter-spacing: 0.08em; text-align: center; }
+body.touch .pz-note { display: none; } /* no Esc key; Free sail does the same */
 body.touch .pz-btns button { padding: 13px 0; }
 
 /* The landmark caption (world/Discovery.ts) fades out while the end card is up. */
@@ -102,13 +129,19 @@ export class PassageUi {
   private readonly strip: HTMLDivElement;
   private readonly destEl: HTMLDivElement;
   private readonly lineEl: HTMLDivElement;
-  private readonly warnEl: HTMLDivElement;
+  private readonly hullEl: HTMLDivElement;
+  private readonly hullBar: HTMLElement;
+  private readonly hullPct: HTMLElement;
+  private readonly alertEl: HTMLDivElement;
   private acc = 1;
   private shownDest = '';
   private shownLine = '';
   private stripOn = false;
-  private warnShown = false;
-  private warnTimer = 0;
+  private shownHull = -1;
+  private lastHull = 0;
+  private watch = new HullWatch();
+  private alertT = 0;
+  private hitT = 0;
   private end: HTMLDivElement | null = null;
   private endKey: ((e: KeyboardEvent) => void) | null = null;
   private copyTimer = 0;
@@ -118,11 +151,18 @@ export class PassageUi {
     this.strip = document.createElement('div');
     this.strip.className = 'pz-strip';
     this.strip.setAttribute('aria-live', 'off');
-    this.strip.innerHTML = '<div class="pz-dest"></div><div class="pz-line"></div><div class="pz-warn" role="status"></div>';
+    this.strip.innerHTML = '<div class="pz-dest"></div><div class="pz-line"></div>' +
+      '<div class="pz-hull"><span>hull</span><span class="pz-h-track"><i></i></span><span class="pz-h-pct"></span></div>';
     this.destEl = this.strip.children[0] as HTMLDivElement;
     this.lineEl = this.strip.children[1] as HTMLDivElement;
-    this.warnEl = this.strip.children[2] as HTMLDivElement;
-    document.body.appendChild(this.strip);
+    this.hullEl = this.strip.children[2] as HTMLDivElement;
+    this.hullBar = this.hullEl.querySelector('i') as HTMLElement;
+    this.hullPct = this.hullEl.querySelector('.pz-h-pct') as HTMLElement;
+    this.alertEl = document.createElement('div');
+    this.alertEl.className = 'pz-alert';
+    this.alertEl.setAttribute('role', 'status');
+    this.alertEl.innerHTML = '<div><span></span><b></b></div><div></div>';
+    document.body.append(this.strip, this.alertEl);
   }
 
   /** True while the end card is up (gate helm keys and camera drags on this). */
@@ -138,18 +178,19 @@ export class PassageUi {
     ensureStyle();
     const el = document.createElement('div');
     el.className = 'pz-orders';
+    const today = isTodaysStorm(plan.storm);
     const meta =
       difficulty === 'navigator'
         ? `Course ${formatBearing(plan.courseBearing)} · ${formatDistance(plan.distance)} · nightfall 18:45 · navigator`
         : `${formatDistance(plan.distance)} · nightfall 18:45 · pilot`;
     const extra: string[] = [];
-    if (best) extra.push(`Your best today: ${describeResult(best)}`);
+    if (best) extra.push(`Your best${today ? ' today' : ''}: ${describeResult(best)}`);
     if (streak > 1) extra.push(`Streak ${streak}`);
     el.innerHTML = `
-      <div class="pz-o-num">Daily storm #${plan.storm} · ${new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long' })}</div>
-      <div class="pz-o-text">Today’s orders: make <b>${esc(plan.destName)}</b> (${esc(plan.destCharacteristic)}) before nightfall</div>
+      <div class="pz-o-num">Daily storm #${plan.storm} · ${stormDateFor(plan.storm).toLocaleDateString(undefined, { day: 'numeric', month: 'long' })}</div>
+      <div class="pz-o-text">${today ? 'Today’s orders' : 'Orders'}: make <b>${esc(plan.destName)}</b> (${esc(plan.destCharacteristic)}) before nightfall</div>
       <div class="pz-o-meta">${esc(meta)}</div>
-      <div class="pz-o-hint">Find it by its light. M opens the chart.</div>
+      <div class="pz-o-hint">Find it by its light. ${document.body.classList.contains('touch') ? 'The map button opens the chart.' : 'M opens the chart.'}</div>
       ${extra.length ? `<div class="pz-o-meta">${esc(extra.join(' · '))}</div>` : ''}`;
     return el;
   }
@@ -161,40 +202,69 @@ export class PassageUi {
       this.stripOn = on;
       this.strip.classList.toggle('shown', on);
       this.acc = 1;
+      if (!on) this.hideAlert();
     }
-    if (this.warnTimer > 0) {
-      this.warnTimer -= dt;
-      if (this.warnTimer <= 0) this.warnEl.classList.remove('shown');
-    }
+    if (this.alertT > 0 && (this.alertT -= dt) <= 0) this.hideAlert();
+    if (this.hitT > 0 && (this.hitT -= dt) <= 0) this.hullEl.classList.remove('hit');
     if (!on || !p) return;
     this.acc += dt;
     if (this.acc < 0.25) return;
+    const alert = this.watch.update(this.acc, p);
     this.acc = 0;
+    this.showHull(p.hull);
+    if (alert) this.showAlert(alert, p.hull);
     const dest = `Make ${p.plan.destName}`;
     if (dest !== this.shownDest) {
       this.shownDest = dest;
       this.destEl.textContent = dest;
     }
     const tail = p.difficulty === 'navigator' ? `CRS ${formatBearing(p.plan.courseBearing)}` : formatDistance(p.distanceToDest);
-    const line = `${p.clockText} · hull ${Math.round(p.hull * 100)}% · ${tail}`;
+    const line = `${p.clockText} · ${tail}`;
     if (line !== this.shownLine) {
       this.shownLine = line;
       this.lineEl.textContent = line;
     }
-    if (!this.warnShown && p.hull < 0.3 && p.hull > 0) {
-      this.warnShown = true;
-      p.lowHullWarned = true;
-      this.warnEl.textContent = 'Taking on water — ease the throttle into the seas.';
-      this.warnEl.classList.add('shown');
-      this.warnTimer = 9;
-    }
   }
 
-  /** Forget the one-time warning (call when a new passage starts). */
+  /** The hull gauge (4 Hz, written only when the shown percentage changes). */
+  private showHull(hull: number): void {
+    const pct = Math.round(hull * 100);
+    // A blow (not slow wear) lights the gauge.
+    if (this.lastHull - hull >= 0.007) {
+      this.hitT = 0.5;
+      this.hullEl.classList.add('hit');
+    }
+    this.lastHull = hull;
+    if (pct === this.shownHull) return;
+    this.shownHull = pct;
+    this.hullBar.style.transform = `scaleX(${(pct / 100).toFixed(2)})`;
+    this.hullPct.textContent = `${pct}%`;
+    this.hullEl.classList.toggle('mid', pct < 60 && pct >= 30);
+    this.hullEl.classList.toggle('low', pct < 30);
+  }
+
+  private showAlert(a: HullAlert, hull: number): void {
+    const [line, advice] = this.alertEl.children as unknown as [HTMLElement, HTMLElement];
+    line.children[0].textContent = a.text;
+    const pct = Math.round(a.lost * 100);
+    line.children[1].textContent = pct >= 1 ? `hull −${pct}%` : '';
+    advice.textContent = a.advice;
+    this.alertEl.classList.toggle('low', hull < 0.3 || a.lost >= 0.1);
+    this.alertEl.classList.add('shown');
+    this.alertT = a.advice ? 5.5 : 4;
+  }
+
+  private hideAlert(): void {
+    this.alertT = 0;
+    this.alertEl.classList.remove('shown');
+  }
+
+  /** Forget the last run's hull and alerts (call when a new passage starts). */
   resetForNewPassage(): void {
-    this.warnShown = false;
-    this.warnTimer = 0;
-    this.warnEl.classList.remove('shown');
+    this.watch = new HullWatch();
+    this.hideAlert();
+    this.shownHull = -1;
+    this.lastHull = 0;
     this.shownDest = this.shownLine = '';
     this.acc = 1;
   }
@@ -230,7 +300,7 @@ export class PassageUi {
           <div class="pz-title">${OUTCOME_TITLE[outcome]}</div>
           <div class="pz-sub">${esc(p.outcomeLine())}</div>
         </div>
-        <div class="pz-stats">${rows.map(([k, v]) => `<div><span class="pz-k">${k}</span>${v}</div>`).join('')}</div>
+        <div class="pz-stats">${rows.map(([k, v]) => `<div><span class="pz-k">${k}</span><span>${v}</span></div>`).join('')}</div>
         <div class="pz-btns">
           <button type="button" class="pz-primary" data-a="copy">Copy result</button>
           ${canShare ? '<button type="button" data-a="share">Share</button>' : ''}

@@ -30,7 +30,7 @@ import { FrameGovernor } from './render/FrameGovernor';
 import { GpuTimer } from './render/GpuTimer';
 import { Warmup } from './render/Warmup';
 import { LANDMARKS } from './world/layout';
-import { currentStormNumber, makeRng } from './game/seed';
+import { currentStormNumber, makeRng, stormDateFor } from './game/seed';
 import { bearingDeg, bearingDiff, headingToBearingDeg } from './game/nav';
 import { Passage, planPassage, type Difficulty, type Outcome } from './game/Passage';
 import { PassageUi } from './ui/PassageUi';
@@ -212,7 +212,7 @@ const pui = new PassageUi();
 const compass = new Compass();
 compass.setVisible(false);
 const chart = new Chart();
-const stormDate = new Date(2026, 11, 13 + storm).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+const stormDate = stormDateFor(storm).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 chart.setTitle(`Storm Passage #${storm} · ${stormDate}`);
 chart.setPlan(plan);
 const chartBtn = new ChartButton(() => {
@@ -261,6 +261,7 @@ function beginPassage(m: 'daily' | 'free'): void {
   pui.resetForNewPassage();
   radio.clear();
   if (m === 'daily') {
+    freeDusk = 0;
     placeAtStart();
     chart.clearTrack();
     chart.setPlan(plan);
@@ -295,7 +296,8 @@ function onPassageEnd(p: Passage): void {
     url: shareUrl(),
     onFree: () => {
       resume();
-      beginPassage('free'); // the boat stays where it is
+      freeDusk = 1 - p.daylight;
+      beginPassage('free'); // the boat stays where it is, and so does the hour
     },
     onAgain: () => {
       resume();
@@ -335,24 +337,40 @@ const cmpHazards: Record<string, CompassMarker> = {
 let compassOn = false;
 let radioOn = true;
 
-// Nightfall: as the passage clock runs out the light eases down by at most 25% and cools a little
-// (comfort: never dark). Lerps from the 17:00 values; exposure is untouched.
+// Nightfall: the 17:00 light holds for the first 40% of the clock, then eases down to a blue, near-dark
+// dusk at 18:45. The brightness falls by equal ratios (even steps to the eye) and stops where the crests
+// and the boat still read by the sky alone. Lerps from the 17:00 values; exposure is untouched.
+const NIGHT_LIGHT = 0.19; // sky light left at nightfall
+const NIGHT_SUN = 0.04; // the low sun's break in the cloud goes first
 const dayZenith = lighting.skyZenith.value.clone();
 const dayHorizon = lighting.skyHorizon.value.clone();
 const dayFog = lighting.fogColor.value.clone();
 const daySun = lighting.sunColor.value.clone();
 const dayHemi = hemi.intensity;
+// The rain and the glow round the lamps are tuned against a daylight sky. Against a dark one the same
+// light reads as a downpour and a white-out, so both ease back with the sky: the weather stays the same.
+const dayRain = { lamp: rain.lampGain, flood: rain.floodGain, cap: rain.lampStreakCap };
+const dayHalo = { sigma: halos.sigma, floor: halos.sigmaFloor };
 const duskTint = new THREE.Color();
 let dusk = 0;
 let duskShown = 0;
+/** Free sail has no clock: it keeps the light it began with (after a passage, that of the ending). */
+let freeDusk = 0;
 function applyDusk(k: number): void {
-  const dim = 1 - 0.25 * k;
-  duskTint.setRGB((1 - 0.07 * k) * dim, (1 - 0.02 * k) * dim, (1 + 0.03 * k) * dim);
+  const dim = Math.pow(NIGHT_LIGHT, k);
+  duskTint.setRGB((1 - 0.28 * k) * dim, (1 - 0.08 * k) * dim, (1 + 0.16 * k) * dim);
   lighting.skyZenith.value.copy(dayZenith).multiply(duskTint);
   lighting.skyHorizon.value.copy(dayHorizon).multiply(duskTint);
   lighting.fogColor.value.copy(dayFog).multiply(duskTint);
-  lighting.sunColor.value.copy(daySun).multiply(duskTint);
+  lighting.sunColor.value.copy(daySun).multiplyScalar(Math.pow(NIGHT_SUN, k));
   hemi.intensity = dayHemi * dim;
+  const wet = 1 - 0.65 * k;
+  rain.lampGain = dayRain.lamp * wet;
+  rain.floodGain = dayRain.flood * wet;
+  rain.lampStreakCap = dayRain.cap * wet;
+  const glow = 1 - 0.4 * k;
+  halos.sigma = dayHalo.sigma * glow;
+  halos.sigmaFloor = dayHalo.floor * glow;
 }
 
 // Size of the canvas: window x pixel ratio, within the level's pixel budget. At Ultra ~2.1 MP (1080p)
@@ -991,6 +1009,7 @@ function run(now: number, realDt: number): void {
   if (dt > 0) {
     physics.step(dt, input);
     const hit = landmarks.repel(physics.position, physics.velocity, dt); // inward speed m/s, 0 = no contact
+    if (hit > 0) voyage?.addRock(hit, landmarks.struck);
     if (hit > 0.8) {
       rig.impulse(Math.min(1.5, hit / 6));
       audio.slam(Math.min(1.5, hit / 5), Math.atan2(physics.position.x - camera.position.x, physics.position.z - camera.position.z));
@@ -1248,7 +1267,7 @@ function updatePassageUi(realDt: number, heading: number): void {
   radio.update(realDt);
 
   // Nightfall light: eased (time constant ~2.5 s) so a restart brightens gently instead of cutting.
-  const target = p ? 1 - p.daylight : 0;
+  const target = !p ? 0 : p.mode === 'free' ? freeDusk : 1 - p.daylight;
   dusk += (target - dusk) * (1 - Math.exp(-realDt / 2.5));
   if (Math.abs(dusk - duskShown) > 0.002 || (target === 0 && dusk < 0.002 && duskShown !== 0)) {
     duskShown = dusk < 0.002 && target === 0 ? 0 : dusk;

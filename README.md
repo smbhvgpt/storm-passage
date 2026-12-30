@@ -29,14 +29,14 @@ npm run build      # produces dist/
 
 ## Comfort
 
-The image and sound are tuned for long sessions: ~5 pm light under heavy overcast, lightning as single soft flashes (no strobing; softer still if your system asks for reduced motion, or switch it off in the gear menu), light rain that stays off the lens, and a smooth wind-and-sea sound without sharp clicks or whistles.
+The image and sound are tuned for long sessions: ~5 pm light under heavy overcast (a daily passage ends in a slow, still readable dusk), lightning as single soft flashes (no strobing; softer still if your system asks for reduced motion, or switch it off in the gear menu), light rain that stays off the lens, and a smooth wind-and-sea sound without sharp clicks or whistles.
 
 ## The daily passage
 
 Every day brings a new storm, the same for every player: **Storm Passage #N** (#1 was 14 December 2026; `?storm=N` replays another). The start card shows today's orders: *make <lighthouse> before nightfall*, 3–6 km away. The boat starts pointing well off the course, so you have to find your way.
 
-- **Start today's passage** (or click anywhere on the card): the clock runs from 17:00 to nightfall at 18:45, about 7–15 minutes of play depending on the distance. The light eases a little toward dusk.
-- **Hull:** hard slams into the sea, green water on deck and the monster crest wear the hull down. Ordinary slams cost nothing; driving flat out into head seas can sink you. Ease the throttle into the seas.
+- **Start today's passage** (or click anywhere on the card): the clock runs from 17:00 to nightfall at 18:45, about 7–15 minutes of play depending on the distance. The light holds for the first 40% of the clock, then slowly falls to a dark blue dusk by 18:45, when the lamps and lighthouses take over.
+- **Hull:** hard slams into the sea, green water on deck, the monster crest and rocks wear the hull down. Ordinary slams cost nothing; driving flat out into head seas can sink you. Ease the throttle into the seas. Striking rocks, the wreck or the platform costs more the faster you hit: a nudge is free, 6 knots about 4%, full speed about half the hull. The gauge at the top turns amber below 60% and red below 30%, and a short message says what cost you hull and what to do.
 - **Endings:** you arrive within 260 m of the light, you are caught by nightfall, or you founder. The end card shows your time, the hull, the slams, what you met at sea and the marks you charted. **Copy result** gives a short, Wordle-style text to share. Your best result per storm and your streak of arrivals are kept in the browser.
 - **Free sail:** no orders and no clock, with the same sea, compass and chart. Choose it on the start card or on the end card, where it keeps the boat where it is.
 - **Pilot / Navigator** (toggle on the start card): *Pilot* is the default. The compass shows the live bearing and distance to the light, and the chart marks your position and track. *Navigator* shows only the plotted course from the start. The chart has no "you are here", so you fix your position by identifying lighthouses by their flash patterns (the chart lists each light's characteristic).

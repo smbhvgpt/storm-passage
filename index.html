@@ -140,6 +140,15 @@
   }
   body.touch .pz-strip { left: 50% !important; transform: translateX(-50%); top: calc(96px + env(safe-area-inset-top)) !important;
     max-width: calc(100vw - 140px) !important; justify-items: center; text-align: center; }
+  /* The hull alert sits below whatever is stacked under the ribbon. */
+  @media (max-width: 900px) { .pz-alert { top: calc(162px + env(safe-area-inset-top)) !important; } }
+  body.touch .pz-alert { top: calc(162px + env(safe-area-inset-top)) !important; }
+  /* Phone on its side, iPad: there is room beside the ribbon, so the strip leaves the masthead clear. */
+  @media (orientation: landscape) and (min-width: 700px) {
+    body.touch .pz-strip { left: calc(76px + env(safe-area-inset-left)) !important; transform: none; top: calc(20px + env(safe-area-inset-top)) !important;
+      max-width: calc(50vw - 240px) !important; justify-items: start; text-align: left; }
+    body.touch .pz-alert { top: calc(98px + env(safe-area-inset-top)) !important; }
+  }
   .stick { display: none; position: fixed; left: calc(28px + env(safe-area-inset-left)); bottom: calc(28px + env(safe-area-inset-bottom));
     width: 132px; height: 132px; z-index: 4; pointer-events: none; }
   body.touch .stick { display: block; }

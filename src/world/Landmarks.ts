@@ -113,6 +113,8 @@ export class Landmarks {
   beamGain = 0.7;
   /** Boat radius used by repel() (m). */
   boatRadius = 5.5;
+  /** Name of the last landmark repel() found the boat against. */
+  struck = '';
   /** 0 low, 1 medium, 2 high. */
   quality = 2;
 
@@ -392,13 +394,14 @@ export class Landmarks {
    * Soft collision: keeps a boat at `pos` (radius boatRadius) out of the islets, stacks, wreck and
    * platform legs by editing its velocity (bounce off, scrub along, push clear). Call right after
    * the physics step. Returns the inward speed of the hardest contact this frame (m/s; 0 = none),
-   * for camera shake / sound / spray.
+   * for camera shake / sound / spray / hull damage; `struck` then names what it hit.
    */
   repel(pos: THREE.Vector3, vel: THREE.Vector3, dt: number): number {
     void dt;
     let impact = 0;
     const br = this.boatRadius;
     for (const it of this.items) {
+      const before = impact;
       const dx = pos.x - it.center.x, dz = pos.z - it.center.z;
       const d = Math.hypot(dx, dz);
       if (d > it.reach + br) continue;
@@ -415,6 +418,7 @@ export class Landmarks {
         const R = c.r + br;
         if (cdist < R && cdist > 1e-3) impact = Math.max(impact, this.push(vel, cx / cdist, cz / cdist, R - cdist));
       }
+      if (impact > before) this.struck = it.def.name;
     }
     return impact;
   }

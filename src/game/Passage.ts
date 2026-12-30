@@ -1,11 +1,12 @@
 /**
  * The passage game mode: today's orders ("make <Lighthouse> before nightfall"), a game clock that
- * runs from 17:00 to nightfall, hull damage from slams and green water, the three endings, stats,
+ * runs from 17:00 to nightfall, hull damage from slams, green water and rocks, the three endings, stats,
  * a Wordle-style share text, and per-storm results kept in localStorage.
  *
  * Pure logic: no three.js, no DOM (localStorage is optional), so it runs under node in the tests.
  */
 import { LANDMARKS, type LandmarkDef } from '../world/layout';
+import type { HullCause } from './HullWatch';
 import { bearingDeg, formatDistance, NM } from './nav';
 import { makeRng, stormSeed } from './seed';
 
@@ -211,6 +212,20 @@ export function monsterDamage(strength: number, speed?: number, bowOn?: number):
   return base * (1 - 0.6 * head * slow);
 }
 
+/**
+ * Hull fraction lost striking rocks, a wreck or a platform leg at `v` m/s (the speed into it, so a
+ * glancing blow is cheap). A nudge is free; 3 m/s (6 kn) -> 4%, 5 m/s -> 12%, 20 kn -> 44%, capped at 60%.
+ */
+export function rockDamage(v: number): number {
+  return Math.min(0.6, 0.014 * Math.pow(Math.max(0, v - 1), 1.55));
+}
+/** Contacts within this window count once (the hardest of them). */
+const ROCK_GRACE = 1.5;
+/** Grinding along the rocks costs at least this much per window (~0.5%/s). */
+const ROCK_SCRAPE = 0.0075;
+/** Contact softer than this (m/s) does nothing. */
+const ROCK_TOUCH = 0.3;
+
 // ---- storage ----
 type ResultsMap = Record<string, PassageResult>;
 
@@ -245,8 +260,10 @@ export class Passage {
   onEnd: ((p: Passage) => void) | null = null;
   /** The best stored result for this storm before this run ended (daily mode), for the end card. */
   previousBest: PassageResult | null = null;
-  /** Set once when the hull first drops below 30%: the UI shows its warning. */
-  lowHullWarned = false;
+  /** Hull lost so far, by cause (HullWatch turns it into the warnings on screen). */
+  readonly lost: Record<HullCause, number> = { sea: 0, rocks: 0, wave: 0 };
+  /** The last landmark struck. */
+  struck = '';
 
   private dist: number;
   private maxProgress = 0;
@@ -255,6 +272,8 @@ export class Passage {
   private graceT = 0;
   private graceDmg = 0;
   private greenT = 0;
+  private rockT = 0;
+  private rockDmg = 0;
   private rogueActive = false;
   private monsterActive = false;
   /** Damage already charged for the current monster wall (only its hardest crest counts). */
@@ -318,6 +337,7 @@ export class Passage {
     this.elapsed += step;
     this.graceT -= step;
     this.greenT -= step;
+    this.rockT -= step;
     const p = clamp(1 - this.dist / Math.max(1, this.plan.distance), 0, 1);
     if (p > this.maxProgress) this.maxProgress = p;
     if (this.mode === 'free') return;
@@ -336,21 +356,35 @@ export class Passage {
     const d = slamDamage(strength);
     if (this.graceT > 0) {
       if (d > this.graceDmg) {
-        this.damage(d - this.graceDmg);
+        this.damage(d - this.graceDmg, 'sea');
         this.graceDmg = d;
       }
       return;
     }
     this.graceT = SLAM_GRACE;
     this.graceDmg = d;
-    this.damage(d);
+    this.damage(d, 'sea');
   }
 
   /** Green water on deck (summed GreenWaterEvent.amount, metres over the deck edge). */
   addGreenWater(amount: number): void {
     if (this.state !== 'underway' || !(amount > 0) || this.greenT > 0) return;
     this.greenT = GREEN_WINDOW;
-    this.damage(GREEN_DAMAGE * Math.min(1, amount));
+    this.damage(GREEN_DAMAGE * Math.min(1, amount), 'sea');
+  }
+
+  /** Contact with a landmark: `speed` into it (m/s, Landmarks.repel), called on every frame of contact. */
+  addRock(speed: number, name: string): void {
+    if (this.state !== 'underway' || !(speed > ROCK_TOUCH)) return;
+    const d = Math.max(ROCK_SCRAPE, rockDamage(speed));
+    if (this.rockT <= 0) {
+      this.rockT = ROCK_GRACE;
+      this.rockDmg = 0;
+    }
+    if (d <= this.rockDmg) return;
+    this.struck = name;
+    this.damage(d - this.rockDmg, 'rocks');
+    this.rockDmg = d;
   }
 
   /**
@@ -364,7 +398,7 @@ export class Passage {
     if (strength > this.stats.maxSlam) this.stats.maxSlam = strength;
     const d = monsterDamage(strength, boatSpeed, bowOn);
     if (d > this.monsterDmg) {
-      this.damage(d - this.monsterDmg);
+      this.damage(d - this.monsterDmg, 'wave');
       this.monsterDmg = d;
     }
   }
@@ -465,8 +499,9 @@ export class Passage {
     return { outcome: this.state as Outcome, time: Math.round(this.elapsed * 10) / 10, hull: Math.round(this.hull * 1000) / 1000, difficulty: this.difficulty };
   }
 
-  private damage(d: number): void {
+  private damage(d: number, cause: HullCause): void {
     if (!(d > 0)) return;
+    this.lost[cause] += Math.min(d, this.hull);
     this.hull = Math.max(0, this.hull - d);
     if (this.mode === 'daily' && this.hull <= 0 && this.state === 'underway') this.finish('foundered');
   }

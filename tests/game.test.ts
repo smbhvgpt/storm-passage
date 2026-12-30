@@ -10,8 +10,10 @@ const store = new Map<string, string>();
   clear: () => store.clear(),
 };
 
-import { Passage, planPassage, slamDamage, monsterDamage, destinationCandidates, timeLimitFor, ARRIVAL_RADIUS } from '../src/game/Passage';
-import { stormNumberFor, stormSeed } from '../src/game/seed';
+import { Passage, planPassage, slamDamage, monsterDamage, rockDamage, destinationCandidates, timeLimitFor, ARRIVAL_RADIUS } from '../src/game/Passage';
+import { HullWatch, type HullAlert } from '../src/game/HullWatch';
+import { stormDateFor, stormNumberFor, stormSeed } from '../src/game/seed';
+import { LABEL_GAP, layoutLabels, type LabelItem } from '../src/ui/labelLayout';
 import { bearingDeg, bearingDiff, headingToBearingDeg } from '../src/game/nav';
 
 let fails = 0;
@@ -23,6 +25,12 @@ check('storm #2 = 15 Dec 2026', stormNumberFor(new Date(2026, 11, 15, 23, 59)) =
 check('storm #19 = 1 Jan 2027', stormNumberFor(new Date(2027, 0, 1, 12)) === 19);
 check('before epoch clamps to 1', stormNumberFor(new Date(2026, 0, 1)) === 1);
 check('seeds differ', stormSeed(1) !== stormSeed(2));
+{
+  let ok = true;
+  for (let n = 1; n <= 800; n++) if (stormNumberFor(stormDateFor(n)) !== n) ok = false;
+  const d = stormDateFor(12);
+  check('storm date is the inverse of its number', ok && d.getDate() === 25 && d.getMonth() === 11, d.toDateString());
+}
 
 // 2. Plans: deterministic, in range, start yaw off course.
 {
@@ -225,6 +233,106 @@ check('seeds differ', stormSeed(1) !== stormSeed(2));
   for (let i = 0; i < 200; i++) { for (let j = 0; j < 5; j++) free.update(0.25, 0, 0, 9); free.addSlam(1.5); }
   check('free mode never ends', free.state === 'underway' && free.daylight === 1);
   check('free mode stores nothing', Passage.resultFor(9) === null);
+}
+
+// 7. Rocks.
+{
+  check('a nudge against the rocks is free', rockDamage(1) === 0);
+  check('rock damage grows with speed', rockDamage(3) > 0.03 && rockDamage(3) < 0.06 && rockDamage(10.3) > 0.4 && rockDamage(10.3) < 0.5 && rockDamage(40) === 0.6,
+    `3 m/s ${rockDamage(3).toFixed(3)}, 20 kn ${rockDamage(10.3).toFixed(3)}`);
+  const p = new Passage(planPassage(5), 'daily');
+  p.start();
+  // One strike: contact on several frames in a row, hardest second.
+  for (const v of [6, 9, 4, 2, 0.5]) p.addRock(v, 'Old Mara Rock');
+  check('one strike counts once (hardest)', Math.abs(1 - p.hull - rockDamage(9)) < 1e-9 && p.struck === 'Old Mara Rock', p.hull.toFixed(3));
+  const h = p.hull;
+  // Held against the rock for 30 s: it grinds, about half a per cent a second.
+  for (let i = 0; i < 600; i++) { p.update(0.05, 0, 0, 1); p.addRock(0.6, 'Old Mara Rock'); }
+  check('grinding costs hull slowly', h - p.hull > 0.1 && h - p.hull < 0.2, (h - p.hull).toFixed(3));
+  const g = p.hull;
+  for (let i = 0; i < 100; i++) { p.update(0.05, 0, 0, 1); p.addRock(0.2, 'Old Mara Rock'); }
+  check('a soft touch costs nothing', p.hull === g);
+  check('losses add up by cause', Math.abs(p.lost.rocks - (1 - p.hull)) < 1e-9 && p.lost.sea === 0 && p.lost.wave === 0);
+  for (let i = 0; i < 4; i++) { for (let k = 0; k < 40; k++) p.update(0.05, 0, 0, 1); p.addRock(11, 'Old Mara Rock'); }
+  check('rocks can sink the boat', p.state === 'foundered');
+}
+
+// 8. Hull alerts: the cause, once, with what to do.
+{
+  const s = { hull: 1, lost: { sea: 0, rocks: 0, wave: 0 }, struck: '' };
+  const w = new HullWatch();
+  const got: [number, HullAlert][] = [];
+  let t = 0;
+  const run = (seconds: number, each?: () => void): void => {
+    for (let i = 0; i < seconds * 4; i++) {
+      each?.();
+      t += 0.25;
+      const a = w.update(0.25, s);
+      if (a) got.push([t, a]);
+    }
+  };
+  const lose = (k: 'sea' | 'rocks' | 'wave', d: number): void => { s.lost[k] += d; s.hull -= d; };
+  run(60, () => lose('sea', 0.0001));
+  check('ordinary slamming stays silent', got.length === 0);
+  run(30, () => lose('sea', 0.00125));
+  check('hard slamming is reported, not nagged', got.length >= 1 && got.length <= 2 && /throttle/.test(got[0][1].advice) && got[0][1].lost >= 0.025, JSON.stringify(got.map((g) => [g[0], g[1].text, +g[1].lost.toFixed(3)])));
+  got.length = 0;
+  s.struck = 'Wreck of the Hesper';
+  lose('rocks', 0.2);
+  run(2);
+  check('a strike names the rock and the loss', got.length === 1 && got[0][1].text === 'Struck the wreck of the Hesper' && Math.abs(got[0][1].lost - 0.2) < 1e-9, got[0]?.[1].text);
+  lose('wave', 0.13);
+  run(1);
+  check('the big wave is reported', got.length === 2 && /wave/.test(got[1][1].text) && Math.abs(got[1][1].lost - 0.13) < 1e-9);
+  got.length = 0;
+  lose('sea', s.hull - 0.29);
+  run(30);
+  check('taking on water once below 30%', got.filter((g) => g[1].text === 'Taking on water').length === 1);
+  got.length = 0;
+  lose('sea', s.hull - 0.1);
+  run(30);
+  check('nearly gone once below 12%', got.filter((g) => g[1].text === 'Hull nearly gone').length === 1);
+}
+
+// 9. Compass labels never print over one another, and the important one stays.
+{
+  const mk = (x: number, chars: number, rank: number): LabelItem => ({ x, width: chars * 6.04, rank, preferLeft: rank === 1 ? x > 105 : x > 255, left: false, shown: false });
+  const span = (a: LabelItem): [number, number] => (a.left ? [a.x - LABEL_GAP - a.width, a.x - LABEL_GAP] : [a.x + LABEL_GAP, a.x + LABEL_GAP + a.width]);
+  let clash = 0, topHidden = 0, outside = 0, shown = 0;
+  let r = 99;
+  const rnd = (): number => { r ^= r << 13; r ^= r >>> 17; r ^= r << 5; return (r >>> 0) / 4294967296; };
+  for (const width of [360, 300, 273]) {
+    for (let i = 0; i < 20000; i++) {
+      const items = [mk(rnd() * width, 7 + Math.floor(rnd() * 4), 3), mk(rnd() * width, rnd() < 0.5 ? 6 : 8, 1 + Math.floor(rnd() * 2)), mk(width * (0.4 + 0.2 * rnd()), 14, 0), mk(width * (0.4 + 0.2 * rnd()), 16, 0)];
+      const top = items[0];
+      layoutLabels(items, items.length, width);
+      if (!top.shown) topHidden++;
+      const on = items.filter((a) => a.shown);
+      shown += on.length;
+      for (const a of on) {
+        const [a0, a1] = span(a);
+        if (a0 < 0 || a1 > width) outside++;
+        for (const b of on) if (a !== b) { const [b0, b1] = span(b); if (a0 < b1 && b0 < a1) clash++; }
+      }
+    }
+  }
+  check('labels never overlap', clash === 0 && outside === 0, `${shown} labels placed`);
+  check('the hazard label is always shown', topHidden === 0, `${topHidden}`);
+  // The case seen in play: 'big sea' at 284 deg beside 'CRS 311' with the bow on 296, on a phone.
+  const hz = mk(((284 - 296) / 120 + 0.5) * 300, 7, 3), crs = mk(((311 - 296) / 120 + 0.5) * 300, 8, 1);
+  crs.preferLeft = true;
+  layoutLabels([hz, crs], 2, 300);
+  check('big sea and the course are both readable', hz.shown && crs.shown && !(span(hz)[0] < span(crs)[1] && span(crs)[0] < span(hz)[1]));
+  // Swinging a degree to and fro at the limit does not make a label blink.
+  const a = mk(150, 7, 3), b = mk(100, 6, 2);
+  let flips = 0, prev: boolean | null = null;
+  for (let i = 0; i < 200; i++) {
+    b.x = 100 + 1.2 * Math.sin(i * 0.7);
+    layoutLabels([a, b], 2, 300);
+    if (prev !== null && prev !== b.shown) flips++;
+    prev = b.shown;
+  }
+  check('labels do not blink', flips <= 1, `${flips}`);
 }
 
 console.log(fails === 0 ? '\nALL PASS' : `\n${fails} FAILED`);

@@ -6,6 +6,7 @@
  * gesture as before. Self-styled to match the HUD (muted, small type, no motion but colour fades).
  */
 import { Passage, type Difficulty, type PassagePlan } from '../game/Passage';
+import { isTodaysStorm } from '../game/seed';
 import { PassageUi } from './PassageUi';
 
 export type StartChoice = 'daily' | 'free';
@@ -80,7 +81,7 @@ export class StartCard {
     this.orders = this.buildOrders();
     const row = document.createElement('div');
     row.className = 'sc-row';
-    const start = this.button("Start today's passage", 'daily', true);
+    const start = this.button(isTodaysStorm(plan.storm) ? "Start today's passage" : 'Start this passage', 'daily', true);
     const free = this.button('Free sail', 'free', false);
     row.append(start, free);
 

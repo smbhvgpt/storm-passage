@@ -1,4 +1,5 @@
 import { bearingDiff, cardinal16, formatBearing, formatDistance } from '../game/nav';
+import { layoutLabels, type LabelItem } from './labelLayout';
 
 /**
  * Bridge compass ribbon, top centre: a ±60° window of the compass card scrolling under a fixed
@@ -32,10 +33,10 @@ const EDGE = 55.5;
 const EDGE_HAZARD = 51;
 /** Landmark names show only this close to the lubber line. */
 const LANDMARK_LABEL_DEG = 12;
-/** Label priority where labels would collide. */
+/** Label priority where labels would collide (see labelLayout.ts). */
 const RANK: Record<CompassMarkerKind, number> = { landmark: 0, course: 1, destination: 2, hazard: 3 };
-/** A label hides when a higher-priority labelled mark is this close (deg). */
-const LABEL_CLEAR_DEG = 22;
+/** Width of one label character (px): 8.5 px monospace (0.6 em) with 0.1 em letter spacing. */
+const CHAR_PX = 8.5 * 0.71;
 /** Markers absent this long are removed from the pool (their fade-out is long finished). */
 const FORGET_S = 4;
 
@@ -123,6 +124,9 @@ interface MarkerEl {
   left: boolean;
   labelOn: boolean;
   text: string;
+  /** Label text for this tick, and its place on the ribbon. */
+  next: string;
+  lay: LabelItem;
   // Latest data (copied; the caller's objects may be reused).
   bearing: number;
   srcLabel: string;
@@ -143,10 +147,10 @@ export class Compass {
   private hdgText = '';
   private textAcc = 1;
   private frame = 0;
-  /** Bearings (relative to the lubber line) of the labelled non-landmark marks this text tick. */
-  private readonly busy = new Float64Array(16);
-  private readonly busyRank = new Uint8Array(16);
-  private busyN = 0;
+  /** Marks in the window this text tick, for the label layout (the markers' own `lay` objects). */
+  private readonly inWindow: LabelItem[] = [];
+  /** Ribbon width (px), refreshed when the window changes size. */
+  private width = 0;
   /** Set when the ribbon is shown again so every element is rewritten once. */
   private force = true;
 
@@ -157,6 +161,7 @@ export class Compass {
       style.textContent = CSS;
       document.head.appendChild(style);
     }
+    window.addEventListener('resize', this.onResize);
     this.el = document.createElement('div');
     this.el.className = 'cmp';
     this.el.setAttribute('role', 'img');
@@ -197,6 +202,10 @@ export class Compass {
     }
     return parts.join('');
   }
+
+  private readonly onResize = (): void => {
+    this.width = 0;
+  };
 
   setVisible(on: boolean): void {
     if (on === this.visible) return;
@@ -259,17 +268,7 @@ export class Compass {
       }
     }
 
-    // Where the labelled marks sit, so a lower-priority label can yield to a nearby higher one.
-    if (textTick) {
-      this.busyN = 0;
-      for (const e of this.markers.values()) {
-        if (e.kind === 'landmark' || e.seen !== this.frame || this.busyN >= this.busy.length) continue;
-        const d = bearingDiff(e.bearing, this.shown);
-        if (Math.abs(d) > EDGE) continue;
-        this.busy[this.busyN] = d;
-        this.busyRank[this.busyN++] = RANK[e.kind];
-      }
-    }
+    if (textTick) this.layoutLabels();
 
     for (const e of this.markers.values()) {
       const present = e.seen === this.frame;
@@ -299,47 +298,55 @@ export class Compass {
         e.x = x;
         e.root.style.transform = `translateX(${x.toFixed(3)}%)`;
       }
-      // Labels sit right of the glyph (course: left), flipping inward near the ends of the window.
-      const left = e.kind === 'course' ? diff > -25 : diff > 25;
-      if (left !== e.left || this.force) {
-        e.left = left;
-        e.label.classList.toggle('left', left);
-      }
-      if (textTick) this.updateLabel(e, diff);
+      if (textTick) this.updateLabel(e);
     }
     this.forgetAbsent(dt);
     this.force = false;
   }
 
-  private updateLabel(e: MarkerEl, diff: number): void {
-    let text = e.srcLabel;
-    let show = true;
-    switch (e.kind) {
-      case 'destination':
-        if (e.distance === e.distance) text = formatDistance(e.distance);
-        break;
-      case 'course':
-        if (!text) text = `CRS ${formatBearing(e.bearing)}`;
-        break;
-      case 'landmark':
-        show = Math.abs(diff) <= LANDMARK_LABEL_DEG;
-        break;
-      case 'hazard':
-        break;
+  /** Text, side and visibility of every label for this text tick. */
+  private layoutLabels(): void {
+    if (this.width === 0) this.width = this.el.clientWidth;
+    const list = this.inWindow;
+    list.length = 0;
+    for (const e of this.markers.values()) {
+      if (e.seen !== this.frame) continue;
+      const diff = bearingDiff(e.bearing, this.shown);
+      const edge = e.kind === 'landmark' ? HALF : e.kind === 'hazard' ? EDGE_HAZARD : EDGE;
+      const l = e.lay;
+      if (Math.abs(diff) > edge) {
+        l.shown = false; // an arrow at the end of the ribbon has no label
+        continue;
+      }
+      let text = e.srcLabel;
+      if (e.kind === 'destination' && e.distance === e.distance) text = formatDistance(e.distance);
+      else if (e.kind === 'course' && !text) text = `CRS ${formatBearing(e.bearing)}`;
+      else if (e.kind === 'landmark' && Math.abs(diff) > LANDMARK_LABEL_DEG) text = '';
+      if (text) e.next = text;
+      l.x = (diff / (2 * HALF) + 0.5) * this.width;
+      l.width = text.length * CHAR_PX;
+      l.rank = RANK[e.kind];
+      // Labels sit right of the mark (course: left), turned inward near the ends of the window.
+      l.preferLeft = e.kind === 'course' ? diff > -25 : diff > 25;
+      list.push(l);
     }
-    show = show && text.length > 0;
-    // Yield to a higher-priority label nearby (hazard > destination > course > landmark).
-    const rank = RANK[e.kind];
-    for (let i = 0; i < this.busyN && show; i++) {
-      if (this.busyRank[i] > rank && Math.abs(this.busy[i] - diff) < LABEL_CLEAR_DEG) show = false;
+    layoutLabels(list, list.length, this.width);
+  }
+
+  private updateLabel(e: MarkerEl): void {
+    if (e.next !== e.text) {
+      e.text = e.next;
+      e.label.textContent = e.next;
     }
-    if (text !== e.text) {
-      e.text = text;
-      e.label.textContent = text;
+    const { shown, left } = e.lay;
+    // A label fading out keeps its side.
+    if (shown && (left !== e.left || this.force)) {
+      e.left = left;
+      e.label.classList.toggle('left', left);
     }
-    if (show !== e.labelOn || this.force) {
-      e.labelOn = show;
-      e.label.classList.toggle('off', !show);
+    if (shown !== e.labelOn || this.force) {
+      e.labelOn = shown;
+      e.label.classList.toggle('off', !shown);
     }
   }
 
@@ -376,11 +383,13 @@ export class Compass {
     this.layer.appendChild(root);
     return {
       id, kind, root, label, arrow: a, seen: -1, absent: 0, x: NaN, on: false, side: 0, left: false, labelOn: false, text: '',
+      next: '', lay: { x: 0, width: 0, rank: 0, preferLeft: false, left: false, shown: false },
       bearing: 0, srcLabel: '', distance: NaN,
     };
   }
 
   dispose(): void {
+    window.removeEventListener('resize', this.onResize);
     this.el.remove();
     document.body.classList.remove('compass-on');
   }

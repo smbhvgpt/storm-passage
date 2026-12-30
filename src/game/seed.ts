@@ -14,6 +14,16 @@ export function stormNumberFor(date: Date): number {
   return Math.max(1, Math.floor((today - epoch) / DAY_MS) + 1);
 }
 
+/** The calendar day (local) of a storm number: the inverse of stormNumberFor. */
+export function stormDateFor(storm: number): Date {
+  return new Date(EPOCH_Y, EPOCH_M, EPOCH_D + storm - 1);
+}
+
+/** False when an earlier (or later) storm is being replayed with `?storm=N`. */
+export function isTodaysStorm(storm: number): boolean {
+  return storm === stormNumberFor(new Date());
+}
+
 /** Today's storm number, or the `?storm=N` override from the URL. */
 export function currentStormNumber(): number {
   try {
